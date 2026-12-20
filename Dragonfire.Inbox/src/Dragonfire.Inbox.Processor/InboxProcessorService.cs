@@ -27,6 +27,17 @@ public sealed class InboxProcessorService : BackgroundService
     // focuses on cross-instance messages, retries, and channel-overflow recovery.
     private readonly ConcurrentDictionary<Guid, byte> _hotInFlight = new();
 
+    // Set by the hot path whenever it dispatched something. With ordered processing the hot
+    // path only locks the head of each entity partition; the successors are picked up by the
+    // cold path, so hot activity keeps the cold interval at its minimum instead of letting it
+    // back off to ColdMaxPollingInterval while follow-up events are waiting.
+    private int _hotActivity;
+
+    // The cold loop's current backed-off sleep, if any. Hot-path activity cancels it so the
+    // next partition heads are scanned within ColdPollingInterval rather than after a long
+    // idle back-off.
+    private CancellationTokenSource? _coldSleep;
+
     public InboxProcessorService(
         IInboxProcessor processor,
         IInboxSignal signal,
@@ -127,10 +138,12 @@ public sealed class InboxProcessorService : BackgroundService
 
                 try
                 {
+                    bool dispatched;
                     if (batch.Count == 1)
-                        await _processor.TryProcessByIdAsync(batch[0], ct);
+                        dispatched = await _processor.TryProcessByIdAsync(batch[0], ct);
                     else
-                        await _processor.TryProcessByIdsAsync(batch, ct);
+                        dispatched = await _processor.TryProcessByIdsAsync(batch, ct) > 0;
+                    if (dispatched) SignalHotActivity();
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -147,6 +160,20 @@ public sealed class InboxProcessorService : BackgroundService
         catch (OperationCanceledException)
         {
             // Normal shutdown.
+        }
+    }
+
+    private void SignalHotActivity()
+    {
+        Interlocked.Exchange(ref _hotActivity, 1);
+        var sleeping = Interlocked.Exchange(ref _coldSleep, null);
+        try
+        {
+            sleeping?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The cold loop woke up on its own in the meantime.
         }
     }
 
@@ -179,7 +206,8 @@ public sealed class InboxProcessorService : BackgroundService
             }
 
             // Adaptive backoff: any work resets to the minimum; idle scans double up to max.
-            if (processed > 0)
+            var hotWasActive = Interlocked.Exchange(ref _hotActivity, 0) == 1;
+            if (processed > 0 || hotWasActive)
             {
                 currentInterval = minInterval;
             }
@@ -189,13 +217,24 @@ public sealed class InboxProcessorService : BackgroundService
                 currentInterval = TimeSpan.FromTicks(Math.Max(doubledTicks, minInterval.Ticks));
             }
 
+            // A backed-off sleep can be cut short by hot-path activity (see _coldSleep).
+            using var sleepCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Volatile.Write(ref _coldSleep, currentInterval > minInterval ? sleepCts : null);
             try
             {
-                await Task.Delay(currentInterval, ct);
+                await Task.Delay(currentInterval, sleepCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                currentInterval = minInterval;
             }
             catch (OperationCanceledException)
             {
                 break;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _coldSleep, null);
             }
         }
     }

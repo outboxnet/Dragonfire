@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Dragonfire.Inbox.EntityFrameworkCore.Stores;
 using Dragonfire.Inbox.Extensions;
 using Dragonfire.Inbox.Interfaces;
+using Dragonfire.Inbox.Publishing;
 
 namespace Dragonfire.Inbox.EntityFrameworkCore.Extensions;
 
@@ -45,7 +46,8 @@ public static class ServiceCollectionExtensions
 
         builder.Services.AddScoped<IInboxStore, EfCoreInboxStore>();
         builder.Services.AddScoped<IInboxHandlerAttemptStore, EfCoreInboxHandlerAttemptStore>();
-        builder.Services.AddScoped<IInboxPublisher, EfCoreInboxPublisher>();
+        builder.Services.AddScoped<IInboxAdminStore, EfCoreInboxAdminStore>();
+        builder.Services.AddScoped<IInboxPublisher, InboxPublisher>();
 
         return builder;
     }

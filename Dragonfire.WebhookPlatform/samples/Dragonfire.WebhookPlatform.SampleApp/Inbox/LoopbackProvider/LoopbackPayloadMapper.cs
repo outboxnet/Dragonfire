@@ -25,10 +25,15 @@ public sealed class LoopbackPayloadMapper : IWebhookPayloadMapper
         context.Headers.TryGetValue("X-Outbox-Message-Id", out var providerEventId);
         context.Headers.TryGetValue("X-Outbox-Correlation-Id", out var correlationId);
 
-        // Pull tenant + entity directly from the payload — the outbox preserves whatever
-        // shape the publisher passed, so we know the JSON looks like { tenantId, orderId, ... }.
+        // Ordering key: use the sender's own partition key (X-Outbox-Entity-Id, the entityId the
+        // publisher passed, here the customer id) so the inbox keeps the SAME per-entity order the
+        // outbox delivered in. Fall back to the payload's customerId for older senders.
+        context.Headers.TryGetValue("X-Outbox-Entity-Id", out var headerEntityId);
+
+        // Tenant comes from the payload — the outbox preserves whatever shape the publisher
+        // passed, so we know the JSON looks like { tenantId, orderId, customerId, ... }.
         string? tenantId = null;
-        string? entityId = null;
+        string? entityId = string.IsNullOrWhiteSpace(headerEntityId) ? null : headerEntityId;
         try
         {
             using var doc = JsonDocument.Parse(context.RawBody);
@@ -36,7 +41,7 @@ public sealed class LoopbackPayloadMapper : IWebhookPayloadMapper
             if (root.ValueKind == JsonValueKind.Object)
             {
                 if (TryReadString(root, "tenantId", out var t)) tenantId = t;
-                if (TryReadString(root, "orderId", out var o)) entityId = o;
+                if (entityId is null && TryReadString(root, "customerId", out var c)) entityId = c;
             }
         }
         catch (JsonException)

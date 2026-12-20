@@ -9,8 +9,11 @@
     <Project Path="src/Dragonfire.Inbox.EntityFrameworkCore/Dragonfire.Inbox.EntityFrameworkCore.csproj" />
     <Project Path="src/Dragonfire.Inbox.Processor/Dragonfire.Inbox.Processor.csproj" />
     <Project Path="src/Dragonfire.Inbox.Providers/Dragonfire.Inbox.Providers.csproj" />
+    <Project Path="src/Dragonfire.Inbox.Sqlite/Dragonfire.Inbox.Sqlite.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Dragonfire.Inbox.LoadTests/Dragonfire.Inbox.LoadTests.csproj" />
+    <Project Path="tests/Dragonfire.Inbox.Sqlite.Tests/Dragonfire.Inbox.Sqlite.Tests.csproj" />
+    <Project Path="tests/Dragonfire.Inbox.Tests/Dragonfire.Inbox.Tests.csproj" />
   </Folder>
 </Solution>

@@ -146,7 +146,7 @@ The durable queue. Messages are inserted on receipt, locked for dispatch, and mo
 | `ReceivedAt` | `datetimeoffset(3)` | When the HTTP request was received |
 | `ProcessedAt` | `datetimeoffset(3)?` | When all handlers succeeded |
 | `LockedUntil` | `datetimeoffset(3)?` | Visibility timeout expiry |
-| `LockedBy` | `nvarchar(256)?` | Dispatcher instance identity |
+| `LockedBy` | `nvarchar(256)?` | Per-lease fencing token `{InstanceId}#{guid}` |
 | `NextRetryAt` | `datetimeoffset(3)?` | Earliest time this message can be retried |
 | `LastError` | `nvarchar(max)?` | Most recent handler failure message |
 | `CorrelationId` | `nvarchar(128)?` | From provider parse result |
@@ -281,7 +281,7 @@ Multiple instances share the same SQL Server database. Safety guarantees:
 
 **Lock acquisition is atomic.** `TryLockByIdAsync` and `LockNextBatchAsync` both use `UPDATE ... OUTPUT INSERTED.*`. SQL Server evaluates the `WHERE` predicate and applies the lock atomically — only one instance can update a given row.
 
-**Write-backs are lock-guarded.** Every terminal operation includes `WHERE LockedBy = @lockedBy`. If another instance reclaimed the lock (e.g. after lock expiry), the update affects 0 rows and is silently ignored.
+**Write-backs are lease-fenced.** Every lock acquisition gets a fresh token (`InboxLockToken`), and every terminal operation includes `WHERE LockedBy = @token AND Status = Processing`. If the lock was reclaimed (e.g. after lease expiry, even by the same instance), the update affects 0 rows and is silently ignored.
 
 **Instance identity is globally unique.** Default `InstanceId = "{MachineName}-{Guid.NewGuid():N}"` — unique even across containers sharing a hostname.
 

@@ -166,14 +166,15 @@ namespace Dragonfire.WebhookPlatform.SampleApp.Migrations.Outbox
                         .HasDatabaseName("IX_OutboxMessages_Status_LockedUntil")
                         .HasFilter("[LockedUntil] IS NOT NULL");
 
+                    b.HasIndex("EntityId", "TenantId", "CreatedAt")
+                        .HasDatabaseName("IX_OutboxMessages_Ordering")
+                        .HasFilter("[Status] IN (0, 1) AND [EntityId] IS NOT NULL");
+
                     b.HasIndex("Status", "CreatedAt", "LockedUntil", "NextRetryAt")
                         .HasDatabaseName("IX_OutboxMessages_Lock_Candidate")
                         .HasFilter("[Status] IN (0, 1)");
 
                     SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("Status", "CreatedAt", "LockedUntil", "NextRetryAt"), new[] { "TenantId", "UserId", "EntityId", "EventType", "RetryCount" });
-
-                    b.HasIndex("TenantId", "UserId", "EntityId", "Status", "LockedUntil")
-                        .HasDatabaseName("IX_OutboxMessages_PartitionKey_Status");
 
                     b.ToTable("OutboxMessages", "outbox");
                 });

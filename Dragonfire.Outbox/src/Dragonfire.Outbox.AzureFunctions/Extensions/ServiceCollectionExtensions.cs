@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Dragonfire.Outbox.Extensions;
 using Dragonfire.Outbox.Interfaces;
 using Dragonfire.Outbox.Processor;
+using Dragonfire.Outbox.Processor.Extensions;
 
 namespace Dragonfire.Outbox.AzureFunctions.Extensions;
 
@@ -21,7 +22,7 @@ public static class ServiceCollectionExtensions
     public static IOutboxNetBuilder AddAzureFunctionsProcessor(this IOutboxNetBuilder builder)
     {
         // Singleton: the pipeline only takes singletons and manages its own child scopes.
-        builder.Services.AddSingleton<IOutboxProcessor, OutboxProcessingPipeline>();
+        builder.AddOutboxPipeline();
         return builder;
     }
 }

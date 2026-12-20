@@ -1,0 +1,24 @@
+@model ReserveStockInput
+@{ ViewData["Title"] = "Multi-event publish"; }
+<div class="row"><div class="col-lg-6">
+<h3>Reserve stock: multi-event publish</h3>
+<form method="post" class="card p-4">
+    <div asp-validation-summary="All" class="text-danger"></div>
+    <label asp-for="Lines" class="form-label">One <span class="mono">SKU quantity</span> per line</label>
+    <textarea asp-for="Lines" rows="6" class="form-control mono"></textarea>
+    <div class="form-check my-3">
+        <input class="form-check-input" asp-for="DispatchNow" />
+        <label class="form-check-label" asp-for="DispatchNow">Dispatch now</label>
+    </div>
+    <button class="btn btn-primary">Publish all atomically</button>
+</form>
+</div>
+<div class="col-lg-6">
+    <div class="card p-3 mt-5 small">
+        <p><span class="mono">PublishManyAsync</span> writes every event as its own outbox row in one round-trip, committed together.</p>
+        <ul class="mb-0">
+            <li>Each event has its own retries and targets: one failing does not hold the others back.</li>
+            <li><span class="mono">InventoryReserved</span> implements <span class="mono">IEntityEvent</span> with <span class="mono">sku:{Sku}</span>, so lines for the same SKU are delivered strictly in order, and different SKUs in parallel.</li>
+        </ul>
+    </div>
+</div></div>

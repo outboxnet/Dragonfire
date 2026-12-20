@@ -1,0 +1,59 @@
+@model OrderDetailsViewModel
+@{ ViewData["Title"] = "Order " + Ui.Short(Model.Order.Id); }
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h3>Order <span class="mono">@Ui.Short(Model.Order.Id)</span> · @Model.Order.Customer · @Model.Order.Total.ToString("N2")</h3>
+    <div class="d-flex gap-2">
+        @foreach (var action in new[] { "Ship", "Cancel" })
+        {
+            <form method="post" asp-action="@action" asp-route-id="@Model.Order.Id" class="d-flex gap-1">
+                <input type="hidden" name="dispatchNow" value="false" />
+                <button class="btn btn-sm btn-outline-primary">@action</button>
+            </form>
+            <form method="post" asp-action="@action" asp-route-id="@Model.Order.Id">
+                <input type="hidden" name="dispatchNow" value="true" />
+                <button class="btn btn-sm btn-outline-secondary" title="and call IOutboxDispatcher right away">@action + dispatch now</button>
+            </form>
+        }
+        <a class="btn btn-sm btn-light" asp-action="Details" asp-route-id="@Model.Order.Id">↻ refresh</a>
+    </div>
+</div>
+
+<div class="row g-3 mb-3">
+    <div class="col-md-6"><div class="card p-3">
+        <div class="text-muted small">Write model (Orders table)</div><div class="stat">@Model.Order.Status</div>
+    </div></div>
+    <div class="col-md-6"><div class="card p-3">
+        <div class="text-muted small">Read model (built by <span class="mono">OrderSummaryProjection</span> handler)</div>
+        <div class="stat">@(Model.Summary?.Status ?? "—")</div>
+    </div></div>
+</div>
+
+<h5>Outbox messages for <span class="mono">Order:@Model.Order.Id</span> (delivered in this order)</h5>
+@foreach (var m in Model.Messages)
+{
+    <div class="card p-3 mb-3">
+        <div class="d-flex justify-content-between">
+            <div>
+                <span class="badge @Ui.Badge(m.Message.Status)">@m.Message.Status</span>
+                <span class="mono ms-2">@m.Message.EventType</span>
+                <a class="mono ms-2" asp-controller="Outbox" asp-action="Details" asp-route-id="@m.Message.Id">@Ui.Short(m.Message.Id)</a>
+                <span class="text-muted small ms-2">retries @m.Message.RetryCount · tenant @(m.Message.TenantId ?? "—")</span>
+            </div>
+            <span class="text-muted small">@Ui.Ago(m.Message.CreatedAt)</span>
+        </div>
+        @if (m.Message.Status != MessageStatus.Delivered && m.Message.LastError is { } err) { <div class="small text-danger mt-1">Last error: @err</div> }
+        <table class="table table-sm mt-2 mb-0">
+            <thead><tr><th>Target</th><th>#</th><th>Result</th><th>HTTP</th><th>ms</th><th>Error</th></tr></thead>
+            @foreach (var a in m.Attempts)
+            {
+                <tr>
+                    <td class="mono">@(Model.TargetNames.GetValueOrDefault(a.WebhookSubscriptionId) ?? Ui.Short(a.WebhookSubscriptionId))</td>
+                    <td>@a.AttemptNumber</td>
+                    <td><span class="badge @Ui.Badge(a.Status)">@a.Status</span></td>
+                    <td>@a.HttpStatusCode</td><td>@a.DurationMs</td>
+                    <td class="small text-muted">@a.ErrorMessage</td>
+                </tr>
+            }
+        </table>
+    </div>
+}

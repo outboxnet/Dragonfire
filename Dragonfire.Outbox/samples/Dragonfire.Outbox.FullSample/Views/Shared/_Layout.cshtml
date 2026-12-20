@@ -1,0 +1,55 @@
+@{
+    var tenant = Context.Request.Cookies[CookieTenantAccessor.Cookie];
+    var path = Context.Request.Path + Context.Request.QueryString;
+}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    @if (ViewBag.Live == true) { <meta http-equiv="refresh" content="3" /> }
+    <title>@ViewData["Title"] · Dragonfire.Outbox sample</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+    <style>
+        body { background: #f6f7f9; }
+        .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .85em; }
+        td.mono, td .mono { white-space: nowrap; }
+        .payload { max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .card { border: 0; box-shadow: 0 1px 2px rgba(0,0,0,.06); overflow-x: auto; }
+        .stat { font-size: 1.8rem; font-weight: 600; }
+    </style>
+</head>
+<body>
+<nav class="navbar navbar-expand-lg bg-dark navbar-dark mb-4">
+    <div class="container-fluid">
+        <a class="navbar-brand" asp-controller="Home" asp-action="Index">🔥 Dragonfire.Outbox</a>
+        <ul class="navbar-nav me-auto">
+            <li class="nav-item"><a class="nav-link" asp-controller="Orders" asp-action="Index">Orders</a></li>
+            <li class="nav-item"><a class="nav-link" asp-controller="Inventory" asp-action="Index">Multi-event</a></li>
+            <li class="nav-item"><a class="nav-link" asp-controller="Outbox" asp-action="Index">Outbox</a></li>
+            <li class="nav-item"><a class="nav-link" asp-controller="Activity" asp-action="Index">Live activity</a></li>
+            <li class="nav-item"><a class="nav-link" asp-controller="Webhooks" asp-action="Index">Webhook receiver</a></li>
+            <li class="nav-item"><a class="nav-link" href="/health" target="_blank">/health</a></li>
+        </ul>
+        <form class="d-flex gap-2" method="post" asp-controller="Home" asp-action="Tenant">
+            <input type="hidden" name="returnUrl" value="@path" />
+            <select name="tenant" class="form-select form-select-sm" onchange="this.form.submit()" title="Tenant stamped on published events">
+                <option value="" selected="@(tenant is null)">No tenant</option>
+                @foreach (var t in new[] { "acme", "globex", "initech" })
+                {
+                    <option value="@t" selected="@(tenant == t)">Tenant: @t</option>
+                }
+            </select>
+        </form>
+    </div>
+</nav>
+<main class="container-fluid px-4">
+    @if (TempData["Flash"] is string flash) { <div class="alert alert-success">@flash</div> }
+    @if (TempData["Error"] is string error) { <div class="alert alert-danger">@error</div> }
+    @RenderBody()
+</main>
+<footer class="text-muted small text-center my-4">
+    Guarantees and modes: <span class="mono">docs/guarantees.md</span>
+</footer>
+</body>
+</html>

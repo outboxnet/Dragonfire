@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Dragonfire.Outbox.Context;
 using Dragonfire.Outbox.Interfaces;
 using Dragonfire.Outbox.Options;
@@ -12,24 +14,39 @@ namespace Dragonfire.Outbox.Extensions;
 
 public static class ServiceCollectionExtensions
 {
+    /// <summary>
+    /// Registers the outbox core. Options are validated at startup (bad schema names, zero batch
+    /// sizes, too-short visibility timeouts fail fast instead of at the first message).
+    /// </summary>
     public static IOutboxNetBuilder AddOutboxNet(
         this IServiceCollection services,
         Action<OutboxOptions>? configure = null)
     {
-        var options = new OutboxOptions();
-        configure?.Invoke(options);
+        var optionsBuilder = services.AddOptions<OutboxOptions>();
+        if (configure is not null)
+            optionsBuilder.Configure(configure);
+        return AddCore(services, optionsBuilder);
+    }
 
-        services.Configure<OutboxOptions>(o =>
-        {
-            o.SchemaName = options.SchemaName;
-            o.BatchSize = options.BatchSize;
-            o.DefaultVisibilityTimeout = options.DefaultVisibilityTimeout;
-            o.InstanceId = options.InstanceId;
-            o.MaxConcurrentDeliveries = options.MaxConcurrentDeliveries;
-            o.ProcessingMode = options.ProcessingMode;
-            o.EnableOrderedProcessing = options.EnableOrderedProcessing;
-            o.TenantFilter = options.TenantFilter;
-        });
+    /// <summary>
+    /// Registers the outbox core, binding <see cref="OutboxOptions"/> from configuration
+    /// (e.g. <c>configuration.GetSection("Outbox")</c>), then applying <paramref name="configure"/>.
+    /// </summary>
+    public static IOutboxNetBuilder AddOutboxNet(
+        this IServiceCollection services,
+        IConfiguration configuration,
+        Action<OutboxOptions>? configure = null)
+    {
+        var optionsBuilder = services.AddOptions<OutboxOptions>().Bind(configuration);
+        if (configure is not null)
+            optionsBuilder.Configure(configure);
+        return AddCore(services, optionsBuilder);
+    }
+
+    private static IOutboxNetBuilder AddCore(IServiceCollection services, OptionsBuilder<OutboxOptions> optionsBuilder)
+    {
+        optionsBuilder.ValidateOnStart();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
 
         services.AddSingleton<IMessageSerializer, JsonMessageSerializer>();
         // Default accessor returns null for both fields; override with UseHttpContextAccessor().
@@ -40,6 +57,11 @@ public static class ServiceCollectionExtensions
         // Push signal: singleton channel that lets publishers wake the processor immediately,
         // eliminating polling-interval latency for the first message after an idle period.
         services.AddSingleton<IOutboxSignal, ChannelOutboxSignal>();
+        services.AddScoped<Dispatch.OutboxPublishTracker>();
+        services.AddScoped(sp => new Dispatch.OutboxPublishCoordinator(
+            sp.GetRequiredService<IOptions<OutboxOptions>>(),
+            sp.GetRequiredService<IOutboxSignal>(),
+            sp.GetRequiredService<Dispatch.OutboxPublishTracker>()));
 
         return new OutboxNetBuilder(services);
     }
@@ -147,8 +169,28 @@ public static class ServiceCollectionExtensions
         return builder;
     }
 
-    // Removes any existing ISubscriptionReader / ISubscriptionStore registrations and adds
-    // the config-based reader so call order between UseConfigWebhooks and UseSqlServerContext
+    /// <summary>
+    /// For storage providers: registers <typeparamref name="TStore"/> as the database-backed
+    /// <see cref="ISubscriptionStore"/> and, unless <c>UseConfigWebhooks</c> was already called,
+    /// as the <see cref="ISubscriptionReader"/> the processor routes with. Together with
+    /// <c>UseConfigWebhooks</c> removing earlier readers, this makes the call order irrelevant:
+    /// config webhooks always win when configured.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public static void AddDatabaseSubscriptions<TStore>(IServiceCollection services)
+        where TStore : class, ISubscriptionStore
+    {
+        services.AddScoped<TStore>();
+        services.AddScoped<ISubscriptionStore>(sp => sp.GetRequiredService<TStore>());
+        var configChosen = services.Any(d => d.ServiceType == typeof(ISubscriptionReader)
+                                          && d.ImplementationType == typeof(ConfigSubscriptionStore));
+        if (!configChosen)
+            services.AddScoped<ISubscriptionReader>(sp => sp.GetRequiredService<TStore>());
+    }
+
+    // Removes any existing ISubscriptionReader / ISubscriptionStore registrations and adds the
+    // config-based reader. Storage providers registered afterwards skip their reader (see
+    // AddDatabaseSubscriptions), so call order between UseConfigWebhooks and the storage call
     // does not matter.
     // ConfigSubscriptionStore is registered as singleton: it reads from IOptions<WebhookOptions>
     // (itself a singleton) and has no per-request state.

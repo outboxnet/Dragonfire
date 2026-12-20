@@ -51,7 +51,8 @@ internal sealed class EfCoreInboxHandlerAttemptStore : IInboxHandlerAttemptStore
         var sql = $"""
             SELECT a.[HandlerName],
                    COUNT(*)                                                            AS AttemptCount,
-                   MAX(CASE WHEN a.[Status] = @successStatus THEN 1 ELSE 0 END)        AS HasSuccess
+                   MAX(CASE WHEN a.[Status] = @successStatus THEN 1 ELSE 0 END)        AS HasSuccess,
+                   MAX(CASE WHEN a.[Status] = @deadStatus    THEN 1 ELSE 0 END)        AS IsDeadLettered
             FROM [{schema}].[InboxHandlerAttempts] a
             INNER JOIN OPENJSON(@names) WITH ([value] NVARCHAR(512) '$') AS j
                     ON a.[HandlerName] = j.[value]
@@ -73,6 +74,7 @@ internal sealed class EfCoreInboxHandlerAttemptStore : IInboxHandlerAttemptStore
             cmd.CommandText = sql;
             cmd.Parameters.Add(new SqlParameter("@messageId",     System.Data.SqlDbType.UniqueIdentifier) { Value = messageId });
             cmd.Parameters.Add(new SqlParameter("@successStatus", System.Data.SqlDbType.Int)              { Value = (int)InboxHandlerStatus.Success });
+            cmd.Parameters.Add(new SqlParameter("@deadStatus",    System.Data.SqlDbType.Int)              { Value = (int)InboxHandlerStatus.DeadLettered });
             cmd.Parameters.Add(new SqlParameter("@names",         System.Data.SqlDbType.NVarChar, -1)     { Value = namesJson });
 
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -81,7 +83,8 @@ internal sealed class EfCoreInboxHandlerAttemptStore : IInboxHandlerAttemptStore
                 var handlerName = reader.GetString(0);
                 var count       = reader.GetInt32(1);
                 var hasSuccess  = reader.GetInt32(2) == 1;
-                result[handlerName] = new HandlerAttemptState(count, hasSuccess);
+                var isDead      = reader.GetInt32(3) == 1;
+                result[handlerName] = new HandlerAttemptState(count, hasSuccess) { IsDeadLettered = isDead };
             }
         }
         finally

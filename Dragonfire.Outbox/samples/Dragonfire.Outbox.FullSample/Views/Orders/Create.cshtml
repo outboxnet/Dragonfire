@@ -1,0 +1,49 @@
+@model CreateOrderInput
+@{ ViewData["Title"] = "New order"; }
+<div class="row"><div class="col-lg-7">
+<h3>New order</h3>
+<form method="post" class="card p-4">
+    <div asp-validation-summary="ModelOnly" class="text-danger"></div>
+    <div class="mb-3">
+        <label asp-for="Customer" class="form-label"></label>
+        <input asp-for="Customer" class="form-control" />
+        <span asp-validation-for="Customer" class="text-danger small"></span>
+    </div>
+    <div class="mb-3">
+        <label asp-for="Total" class="form-label"></label>
+        <input asp-for="Total" class="form-control" />
+        <div class="form-text">Over 10,000 triggers the fraud-check handler's permanent failure (dead-letter).</div>
+        <span asp-validation-for="Total" class="text-danger small"></span>
+    </div>
+    <div class="mb-3">
+        <label class="form-label">Publishing path</label>
+        @foreach (var p in Enum.GetValues<PublishPath>())
+        {
+            <div class="form-check">
+                <input class="form-check-input" type="radio" asp-for="Path" value="@p" id="p-@p" />
+                <label class="form-check-label" for="p-@p">
+                    @(p == PublishPath.Automatic
+                        ? "Automatic capture: the entity raises OrderPlaced, SaveChanges writes it. No transaction code."
+                        : "Explicit: OutboxUnitOfWork (transaction + retry strategy) + PublishAsync.")
+                </label>
+            </div>
+        }
+    </div>
+    <div class="form-check mb-3">
+        <input class="form-check-input" asp-for="DispatchNow" />
+        <label class="form-check-label" asp-for="DispatchNow">Dispatch now: call <span class="mono">IOutboxDispatcher</span> from this controller after commit</label>
+    </div>
+    <button class="btn btn-primary">Place order</button>
+</form>
+</div>
+<div class="col-lg-5">
+    <div class="card p-3 mt-5 small">
+        <b>What happens</b>
+        <ol class="mb-0">
+            <li>The order row and the outbox row commit in one transaction.</li>
+            <li>The processor (or your explicit dispatch) locks the message with a fresh fencing token.</li>
+            <li>Targets run in parallel: the read-model projection, the confirmation email (fails ~20% on first try), the fraud check, the audit trail and the webhook.</li>
+            <li>Each target's success is recorded; only failed targets are retried with back-off.</li>
+        </ol>
+    </div>
+</div></div>

@@ -50,4 +50,27 @@ public sealed class GenericHmacWebhookOptions
     /// Optional header carrying a tenant identifier.
     /// </summary>
     public string? TenantIdHeader { get; set; }
+
+    /// <summary>
+    /// Optional JSON property used as the provider event id (dedup key) — read from each
+    /// event object. Takes precedence over <see cref="EventIdHeader"/>.
+    /// </summary>
+    public string? EventIdJsonProperty { get; set; }
+
+    /// <summary>
+    /// Multi-event webhooks: name of the JSON array property holding the events (e.g.
+    /// <c>"events"</c>), or <c>"$"</c> when the body itself is a JSON array. When set and present,
+    /// the request is split into one inbox message per element — each persisted atomically
+    /// with the others, deduplicated individually and dispatched on its own. Event type,
+    /// entity id and event id are then read from each element. When the body has no such
+    /// array it is treated as a single event.
+    /// </summary>
+    public string? EventsJsonProperty { get; set; }
+
+    /// <summary>
+    /// Multi-event webhooks: when set, an extra "envelope" message carrying the whole body is
+    /// stored under this event type alongside the individual events, so a handler can opt in
+    /// to receiving the batch as a unit.
+    /// </summary>
+    public string? BatchEnvelopeEventType { get; set; }
 }

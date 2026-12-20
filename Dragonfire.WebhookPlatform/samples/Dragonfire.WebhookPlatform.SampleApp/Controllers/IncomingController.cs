@@ -2,6 +2,7 @@ using Dragonfire.Inbox.EntityFrameworkCore;
 using Dragonfire.Inbox.Models;
 using Dragonfire.WebhookPlatform.SampleApp.Models;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace Dragonfire.WebhookPlatform.SampleApp.Controllers;
@@ -18,11 +19,21 @@ public sealed class IncomingController : Controller
     {
         IQueryable<InboxMessage> query = BuildFilteredQuery(filter);
 
-        var messages = await query
-            .AsNoTracking()
-            .OrderByDescending(m => m.ReceivedAt)
-            .Take(PageSize)
-            .ToListAsync(ct);
+        List<InboxMessage> messages;
+        try
+        {
+            messages = await query
+                .AsNoTracking()
+                .OrderByDescending(m => m.ReceivedAt)
+                .Take(PageSize)
+                .ToListAsync(ct);
+        }
+        catch (SqlException ex) when (filter.HasJsonFilter)
+        {
+            // Malformed JSON path (SQL error 13607 etc.) — show it in the filter bar instead of a 500.
+            filter.Error = $"JSON filter rejected by SQL Server: {ex.Message}";
+            messages = [];
+        }
 
         var ids = messages.Select(m => m.Id).ToList();
         var attempts = await _db.InboxHandlerAttempts

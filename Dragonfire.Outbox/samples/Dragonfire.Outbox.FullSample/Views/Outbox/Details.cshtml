@@ -1,0 +1,73 @@
+@model OutboxDetailsViewModel
+@{
+    ViewData["Title"] = "Message " + Ui.Short(Model.Message.Id);
+    var m = Model.Message;
+    var names = Model.Targets.ToDictionary(t => t.SubscriptionId, t => $"{t.Kind}: {t.Name}");
+    var relevant = Model.Targets.Where(t => t.EventType == "*" || t.EventType == m.EventType).ToList();
+}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h3><span class="badge @Ui.Badge(m.Status)">@m.Status</span> <span class="mono">@m.EventType</span> <span class="mono text-muted">@m.Id</span></h3>
+    <div class="d-flex gap-2">
+        @if (m.Status is MessageStatus.DeadLettered or MessageStatus.Failed)
+        {
+            <form method="post" asp-action="Requeue"><input type="hidden" name="ids" value="@m.Id" /><button class="btn btn-sm btn-danger">Redrive</button></form>
+        }
+        @if (m.Status == MessageStatus.Pending)
+        {
+            <form method="post" asp-action="Dispatch" asp-route-id="@m.Id"><button class="btn btn-sm btn-primary">Dispatch now</button></form>
+        }
+        <a class="btn btn-sm btn-light" asp-action="Details" asp-route-id="@m.Id">↻ refresh</a>
+    </div>
+</div>
+
+<div class="row g-3">
+    <div class="col-lg-5"><div class="card p-3">
+        <table class="table table-sm mb-0">
+            <tr><th>Created</th><td>@m.CreatedAt.ToString("u") (@Ui.Ago(m.CreatedAt))</td></tr>
+            <tr><th>Processed</th><td>@m.ProcessedAt?.ToString("u")</td></tr>
+            <tr><th>Partition</th><td class="mono">tenant=@(m.TenantId ?? "∅") user=@(m.UserId ?? "∅") entity=@(m.EntityId ?? "∅")</td></tr>
+            <tr><th>Correlation</th><td class="mono">@m.CorrelationId</td></tr>
+            <tr><th>Trace</th><td class="mono">@m.TraceId</td></tr>
+            <tr><th>Retries</th><td>@m.RetryCount @(m.NextRetryAt is { } n ? $"· next {n:u}" : "")</td></tr>
+            <tr><th>Lease</th><td class="mono">@(m.LockedBy ?? "—") @(m.LockedUntil is { } u ? $"until {u:HH:mm:ss}" : "")</td></tr>
+            <tr><th>Last error</th><td class="text-danger small">@(m.Status == MessageStatus.Delivered ? "" : m.LastError)</td></tr>
+            <tr><th>Headers</th><td class="mono">@(m.Headers is null ? "" : string.Join(", ", m.Headers.Select(h => $"{h.Key}={h.Value}")))</td></tr>
+        </table>
+        <h6 class="mt-3">Payload</h6>
+        <pre class="mono bg-light p-2 mb-0">@m.Payload</pre>
+    </div></div>
+    <div class="col-lg-7">
+        <div class="card p-3 mb-3">
+            <h6>Targets for this event</h6>
+            <table class="table table-sm mb-0">
+                <thead><tr><th>Target</th><th>Attempts</th><th>State</th></tr></thead>
+                @foreach (var t in relevant)
+                {
+                    var att = Model.Attempts.Where(a => a.WebhookSubscriptionId == t.SubscriptionId).ToList();
+                    var state = att.Any(a => a.Status == DeliveryStatus.Success) ? ("done", "text-bg-success")
+                              : att.Any(a => a.Status == DeliveryStatus.DeadLettered) ? ("rejected permanently", "text-bg-danger")
+                              : att.Count > t.MaxRetries ? ("budget exhausted", "text-bg-danger")
+                              : att.Count == 0 ? ("not attempted", "text-bg-secondary") : ("retrying", "text-bg-warning");
+                    <tr><td class="mono">@t.Kind: @t.Name</td><td>@att.Count / @(t.MaxRetries + 1)</td><td><span class="badge @state.Item2">@state.Item1</span></td></tr>
+                }
+            </table>
+        </div>
+        <div class="card p-3">
+            <h6>Delivery attempts</h6>
+            <table class="table table-sm mb-0">
+                <thead><tr><th>When</th><th>Target</th><th>#</th><th>Result</th><th>HTTP</th><th>ms</th><th>Error / response</th></tr></thead>
+                @foreach (var a in Model.Attempts.OrderBy(a => a.AttemptedAt))
+                {
+                    <tr>
+                        <td class="text-nowrap">@a.AttemptedAt.ToString("HH:mm:ss.fff")</td>
+                        <td class="mono">@(names.GetValueOrDefault(a.WebhookSubscriptionId) ?? Ui.Short(a.WebhookSubscriptionId))</td>
+                        <td>@a.AttemptNumber</td>
+                        <td><span class="badge @Ui.Badge(a.Status)">@a.Status</span></td>
+                        <td>@a.HttpStatusCode</td><td>@a.DurationMs</td>
+                        <td class="small text-muted">@(a.ErrorMessage ?? a.ResponseBody)</td>
+                    </tr>
+                }
+            </table>
+        </div>
+    </div>
+</div>

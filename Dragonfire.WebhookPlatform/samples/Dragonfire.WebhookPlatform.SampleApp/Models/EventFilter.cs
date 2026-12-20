@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Mvc.ModelBinding;
+
 namespace Dragonfire.WebhookPlatform.SampleApp.Models;
 
 /// <summary>
@@ -17,4 +19,11 @@ public sealed class EventFilter
     public bool HasJsonFilter =>
         !string.IsNullOrWhiteSpace(JsonPath) && !string.IsNullOrWhiteSpace(JsonValue);
     public bool IsEmpty => !HasEventType && !HasJsonFilter;
+
+    /// <summary>
+    /// Set by the controller (never bound from the request) when SQL Server rejects the JSON
+    /// filter — e.g. a malformed path such as <c>customerId</c> instead of <c>$.customerId</c>.
+    /// </summary>
+    [BindNever]
+    public string? Error { get; set; }
 }

@@ -150,7 +150,8 @@ internal sealed class DirectSqlDeliveryAttemptStore : IDeliveryAttemptStore
         var sql = $"""
             SELECT d.[WebhookSubscriptionId],
                    COUNT(*)                                                       AS AttemptCount,
-                   MAX(CASE WHEN d.[Status] = @SuccessStatus THEN 1 ELSE 0 END)  AS HasSuccess
+                   MAX(CASE WHEN d.[Status] = @SuccessStatus THEN 1 ELSE 0 END)  AS HasSuccess,
+                   MAX(CASE WHEN d.[Status] = @PermanentStatus THEN 1 ELSE 0 END) AS HasPermanentFailure
             FROM [{_schema}].[DeliveryAttempts] d
             INNER JOIN OPENJSON(@Ids) WITH ([value] UNIQUEIDENTIFIER '$') AS j
                     ON d.[WebhookSubscriptionId] = j.[value]
@@ -167,6 +168,7 @@ internal sealed class DirectSqlDeliveryAttemptStore : IDeliveryAttemptStore
         command.CommandText = sql;
         command.Parameters.Add(new SqlParameter("@OutboxMessageId", SqlDbType.UniqueIdentifier) { Value = messageId });
         command.Parameters.Add(new SqlParameter("@SuccessStatus",   SqlDbType.Int)              { Value = (int)DeliveryStatus.Success });
+        command.Parameters.Add(new SqlParameter("@PermanentStatus", SqlDbType.Int) { Value = (int)DeliveryStatus.DeadLettered });
         command.Parameters.Add(new SqlParameter("@Ids",             SqlDbType.NVarChar, -1)     { Value = idsJson });
 
         var result = new Dictionary<Guid, SubscriptionDeliveryState>();
@@ -176,7 +178,7 @@ internal sealed class DirectSqlDeliveryAttemptStore : IDeliveryAttemptStore
             var subId      = reader.GetGuid(0);
             var count      = reader.GetInt32(1);
             var hasSuccess = reader.GetInt32(2) == 1;
-            result[subId]  = new SubscriptionDeliveryState(count, hasSuccess);
+            result[subId]  = new SubscriptionDeliveryState(count, hasSuccess, reader.GetInt32(3) == 1);
         }
 
         return result;

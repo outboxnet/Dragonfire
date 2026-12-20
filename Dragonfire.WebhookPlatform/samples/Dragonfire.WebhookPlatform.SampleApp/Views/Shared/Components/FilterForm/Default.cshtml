@@ -37,6 +37,10 @@
             </a>
         </div>
     </div>
+    @if (!string.IsNullOrEmpty(f.Error))
+    {
+        <p class="text-xs text-red-700">@f.Error</p>
+    }
     <p class="text-xs text-slate-500">
         Filters AND together. JSON path uses
         <code class="text-slate-700">JSON_VALUE(Payload, '&lt;path&gt;')</code> on SQL Server.

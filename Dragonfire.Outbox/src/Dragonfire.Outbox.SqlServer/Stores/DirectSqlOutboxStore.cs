@@ -3,12 +3,14 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Dragonfire.Outbox.Interfaces;
+using Dragonfire.Outbox.Internal;
 using Dragonfire.Outbox.Models;
+using Dragonfire.Outbox.Observability;
 using Dragonfire.Outbox.Options;
 
 namespace Dragonfire.Outbox.SqlServer.Stores;
 
-internal sealed class DirectSqlOutboxStore : IOutboxStore
+internal sealed class DirectSqlOutboxStore : IOutboxStore, IOutboxAdminStore
 {
     private readonly string _connectionString;
     private readonly OutboxOptions _options;
@@ -24,39 +26,48 @@ internal sealed class DirectSqlOutboxStore : IOutboxStore
         _logger = logger;
     }
 
-    public async Task SaveMessageAsync(OutboxMessage message, CancellationToken ct = default)
-    {
-        var schema = _options.SchemaName;
-        var sql = $"""
-            INSERT INTO [{schema}].[OutboxMessages]
-                ([Id], [EventType], [Payload], [CorrelationId], [TraceId], [Status], [RetryCount], [CreatedAt], [Headers], [TenantId], [UserId], [EntityId])
-            VALUES
-                (@Id, @EventType, @Payload, @CorrelationId, @TraceId, @Status, @RetryCount, @CreatedAt, @Headers, @TenantId, @UserId, @EntityId)
-            """;
+    private string Schema => _options.SchemaName;
 
+    private static SqlParameter P(string name, SqlDbType type, object? value, int size = 0)
+        => new(name, type, size) { Value = value ?? DBNull.Value };
+
+    private static bool IsTransient(Exception ex) => ex is SqlException { Number: 1205 or 1222 };
+
+    // Every statement here is a single atomic batch, so re-running it after a deadlock is safe.
+    private Task<T> WithCommandAsync<T>(string sql, Func<SqlCommand, Task<T>> run, CancellationToken ct, params SqlParameter[] parameters)
+        => TransientRetry.RunAsync(() => WithCommandOnceAsync(sql, run, ct, parameters), IsTransient, ct);
+
+    private async Task<T> WithCommandOnceAsync<T>(string sql, Func<SqlCommand, Task<T>> run, CancellationToken ct, SqlParameter[] parameters)
+    {
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(ct);
-
         await using var command = connection.CreateCommand();
         command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@Id", SqlDbType.UniqueIdentifier) { Value = message.Id == Guid.Empty ? Guid.NewGuid() : message.Id });
-        command.Parameters.Add(new SqlParameter("@EventType", SqlDbType.NVarChar, 256) { Value = message.EventType });
-        command.Parameters.Add(new SqlParameter("@Payload", SqlDbType.NVarChar, -1) { Value = message.Payload });
-        command.Parameters.Add(new SqlParameter("@CorrelationId", SqlDbType.NVarChar, 128) { Value = (object?)message.CorrelationId ?? DBNull.Value });
-        command.Parameters.Add(new SqlParameter("@TraceId", SqlDbType.NVarChar, 128) { Value = (object?)message.TraceId ?? DBNull.Value });
-        command.Parameters.Add(new SqlParameter("@Status", SqlDbType.Int) { Value = (int)message.Status });
-        command.Parameters.Add(new SqlParameter("@RetryCount", SqlDbType.Int) { Value = message.RetryCount });
-        command.Parameters.Add(new SqlParameter("@CreatedAt", SqlDbType.DateTimeOffset) { Value = message.CreatedAt == default ? DateTimeOffset.UtcNow : message.CreatedAt });
-        command.Parameters.Add(new SqlParameter("@Headers", SqlDbType.NVarChar, -1)
-        {
-            Value = message.Headers != null
-                ? (object)System.Text.Json.JsonSerializer.Serialize(message.Headers)
-                : DBNull.Value
-        });
-        command.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 256) { Value = (object?)message.TenantId ?? DBNull.Value });
-        command.Parameters.Add(new SqlParameter("@UserId", SqlDbType.NVarChar, 256) { Value = (object?)message.UserId ?? DBNull.Value });
-        command.Parameters.Add(new SqlParameter("@EntityId", SqlDbType.NVarChar, 256) { Value = (object?)message.EntityId ?? DBNull.Value });
+        // Clone: a retried attempt needs parameters not owned by the previous command.
+        foreach (var p in parameters) command.Parameters.Add(((ICloneable)p).Clone());
+        return await run(command);
+    }
 
+    private Task<int> ExecuteAsync(string sql, CancellationToken ct, params SqlParameter[] parameters)
+        => WithCommandAsync(sql, c => c.ExecuteNonQueryAsync(ct), ct, parameters);
+
+    private Task<List<OutboxMessage>> QueryMessagesAsync(string sql, CancellationToken ct, params SqlParameter[] parameters)
+        => WithCommandAsync(sql, async c =>
+        {
+            var list = new List<OutboxMessage>();
+            await using var reader = await c.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                list.Add(OutboxMessageMapper.MapFromReader(reader));
+            return list;
+        }, ct, parameters);
+
+    public async Task SaveMessageAsync(OutboxMessage message, CancellationToken ct = default)
+    {
+        if (message.Id == Guid.Empty) message.Id = SequentialGuid.NewGuid();
+        if (message.CreatedAt == default) message.CreatedAt = DateTimeOffset.UtcNow;
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(ct);
+        await using var command = OutboxInsertCommand.Build(connection, null, Schema, [message]);
         await command.ExecuteNonQueryAsync(ct);
     }
 
@@ -67,300 +78,116 @@ internal sealed class DirectSqlOutboxStore : IOutboxStore
         IReadOnlySet<Guid>? skipIds = null,
         CancellationToken ct = default)
     {
-        var schema = _options.SchemaName;
+        var hasTenant = _options.TenantFilter is not null;
+        var hasSkip = skipIds is { Count: > 0 };
+        var sql = SqlServerOutboxSql.LockNextBatch(Schema, _options.EnableOrderedProcessing, hasTenant, hasSkip);
 
-        var tenantFilterClause = _options.TenantFilter is not null
-            ? "AND m.[TenantId] = @TenantFilter"
-            : string.Empty;
-
-        var skipIdsClause = skipIds is { Count: > 0 }
-            ? "AND m.[Id] NOT IN (SELECT CAST([value] AS uniqueidentifier) FROM OPENJSON(@SkipJson))"
-            : string.Empty;
-
-        // Null-safe partition equality: (a = b) OR (a IS NULL AND b IS NULL)
-        var orderingClause = _options.EnableOrderedProcessing
-            ? $"""
-
-              AND (
-                (m.[TenantId] IS NULL AND m.[UserId] IS NULL AND m.[EntityId] IS NULL)
-                OR NOT EXISTS (
-                    SELECT 1 FROM [{schema}].[OutboxMessages] m2 WITH (READCOMMITTEDLOCK)
-                    WHERE m2.[Status] = @ProcessingStatus
-                      AND m2.[LockedUntil] > SYSDATETIMEOFFSET()
-                      AND (m2.[TenantId] = m.[TenantId] OR (m2.[TenantId] IS NULL AND m.[TenantId] IS NULL))
-                      AND (m2.[UserId]   = m.[UserId]   OR (m2.[UserId]   IS NULL AND m.[UserId]   IS NULL))
-                      AND (m2.[EntityId] = m.[EntityId] OR (m2.[EntityId] IS NULL AND m.[EntityId] IS NULL))
-                      AND m2.[Id] != m.[Id]
-                )
-              )
-              """
-            : string.Empty;
-
-        // Use a CTE to guarantee ORDER BY is respected when selecting the batch.
-        // Plain UPDATE TOP(n) ... ORDER BY does not guarantee which rows are picked.
-        var sql = $"""
-            WITH Candidates AS (
-                SELECT TOP (@BatchSize) m.[Id]
-                FROM [{schema}].[OutboxMessages] m WITH (UPDLOCK, READPAST)
-                WHERE m.[Status] IN (@PendingStatus, @ProcessingStatus)
-                  AND (m.[LockedUntil] IS NULL OR m.[LockedUntil] < SYSDATETIMEOFFSET())
-                  AND (m.[NextRetryAt] IS NULL OR m.[NextRetryAt] <= SYSDATETIMEOFFSET())
-                  {tenantFilterClause}
-                  {skipIdsClause}
-                {orderingClause}
-                ORDER BY m.[CreatedAt]
-            )
-            UPDATE m
-            SET m.[Status] = @ProcessingStatus,
-                m.[LockedUntil] = DATEADD(SECOND, @VisibilityTimeoutSeconds, SYSDATETIMEOFFSET()),
-                m.[LockedBy] = @LockedBy
-            OUTPUT
-                INSERTED.[Id],
-                INSERTED.[EventType],
-                INSERTED.[Payload],
-                INSERTED.[CorrelationId],
-                INSERTED.[TraceId],
-                INSERTED.[Status],
-                INSERTED.[RetryCount],
-                INSERTED.[CreatedAt],
-                INSERTED.[ProcessedAt],
-                INSERTED.[LockedUntil],
-                INSERTED.[LockedBy],
-                INSERTED.[NextRetryAt],
-                INSERTED.[LastError],
-                INSERTED.[Headers],
-                INSERTED.[TenantId],
-                INSERTED.[UserId],
-                INSERTED.[EntityId]
-            FROM [{schema}].[OutboxMessages] m
-            INNER JOIN Candidates c ON c.[Id] = m.[Id]
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@BatchSize", SqlDbType.Int) { Value = batchSize });
-        command.Parameters.Add(new SqlParameter("@ProcessingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Processing });
-        command.Parameters.Add(new SqlParameter("@PendingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Pending });
-        command.Parameters.Add(new SqlParameter("@VisibilityTimeoutSeconds", SqlDbType.Int) { Value = (int)visibilityTimeout.TotalSeconds });
-        command.Parameters.Add(new SqlParameter("@LockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy });
-        // Only declare @TenantFilter / @SkipJson when the clauses are actually in the SQL.
-        // sp_executesql rejects declared parameters that are not referenced in the query body.
-        if (_options.TenantFilter is not null)
-            command.Parameters.Add(new SqlParameter("@TenantFilter", SqlDbType.NVarChar, 256) { Value = _options.TenantFilter });
-        if (skipIds is { Count: > 0 })
-            command.Parameters.Add(new SqlParameter("@SkipJson", SqlDbType.NVarChar, -1)
-                { Value = System.Text.Json.JsonSerializer.Serialize(skipIds) });
-
-        var messages = new List<OutboxMessage>();
-
-        await using var reader = await command.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
+        var ps = new List<SqlParameter>
         {
-            messages.Add(OutboxMessageMapper.MapFromReader(reader));
-        }
+            P("@batchSize", SqlDbType.Int, batchSize),
+            P("@processingStatus", SqlDbType.Int, (int)MessageStatus.Processing),
+            P("@pendingStatus", SqlDbType.Int, (int)MessageStatus.Pending),
+            P("@visibilityTimeoutSeconds", SqlDbType.Int, (int)visibilityTimeout.TotalSeconds),
+            P("@lockedBy", SqlDbType.NVarChar, lockedBy, 256),
+        };
+        // Only declare parameters referenced by the SQL text (sp_executesql rejects unused ones).
+        if (hasTenant) ps.Add(P("@tenantFilter", SqlDbType.NVarChar, _options.TenantFilter, 256));
+        if (hasSkip) ps.Add(P("@skipJson", SqlDbType.NVarChar, System.Text.Json.JsonSerializer.Serialize(skipIds), -1));
 
+        var messages = await QueryMessagesAsync(sql, ct, ps.ToArray());
         _logger.LogDebug("Locked {Count} outbox messages for processing by {LockedBy}", messages.Count, lockedBy);
         return messages;
     }
 
-    public async Task<bool> MarkAsProcessedAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
-    {
-        var schema = _options.SchemaName;
-        var sql = $"""
-            UPDATE [{schema}].[OutboxMessages]
-            SET [Status] = @Status,
-                [ProcessedAt] = SYSDATETIMEOFFSET(),
-                [LockedUntil] = NULL,
-                [LockedBy] = NULL
-            WHERE [Id] = @Id AND [LockedBy] = @LockedBy
-            """;
+    public Task<OutboxMessage?> TryLockForDispatchAsync(Guid messageId, TimeSpan visibilityTimeout, string lockedBy, CancellationToken ct = default)
+        => TryLockAsync(messageId, visibilityTimeout, lockedBy, explicitDispatch: true, ct);
 
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
+    public Task<OutboxMessage?> TryLockByIdAsync(Guid messageId, TimeSpan visibilityTimeout, string lockedBy, CancellationToken ct = default)
+        => TryLockAsync(messageId, visibilityTimeout, lockedBy, explicitDispatch: false, ct);
 
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@Status", SqlDbType.Int) { Value = (int)MessageStatus.Delivered });
-        command.Parameters.Add(new SqlParameter("@Id", SqlDbType.UniqueIdentifier) { Value = messageId });
-        command.Parameters.Add(new SqlParameter("@LockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy });
-
-        return await command.ExecuteNonQueryAsync(ct) > 0;
-    }
-
-    public async Task<bool> MarkAsFailedAsync(Guid messageId, string lockedBy, string error, CancellationToken ct = default)
-    {
-        var schema = _options.SchemaName;
-        var sql = $"""
-            UPDATE [{schema}].[OutboxMessages]
-            SET [Status] = @Status,
-                [LastError] = @LastError,
-                [LockedUntil] = NULL,
-                [LockedBy] = NULL
-            WHERE [Id] = @Id AND [LockedBy] = @LockedBy
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@Status", SqlDbType.Int) { Value = (int)MessageStatus.Failed });
-        command.Parameters.Add(new SqlParameter("@LastError", SqlDbType.NVarChar, -1) { Value = (object?)error ?? DBNull.Value });
-        command.Parameters.Add(new SqlParameter("@Id", SqlDbType.UniqueIdentifier) { Value = messageId });
-        command.Parameters.Add(new SqlParameter("@LockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy });
-
-        return await command.ExecuteNonQueryAsync(ct) > 0;
-    }
-
-    public async Task<bool> IncrementRetryAsync(Guid messageId, string lockedBy, DateTimeOffset nextRetryAt, string? error = null, CancellationToken ct = default)
-    {
-        var schema = _options.SchemaName;
-        var sql = $"""
-            UPDATE [{schema}].[OutboxMessages]
-            SET [Status] = @Status,
-                [RetryCount] = [RetryCount] + 1,
-                [NextRetryAt] = @NextRetryAt,
-                [LastError] = @LastError,
-                [LockedUntil] = NULL,
-                [LockedBy] = NULL
-            WHERE [Id] = @Id AND [LockedBy] = @LockedBy
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@Status", SqlDbType.Int) { Value = (int)MessageStatus.Pending });
-        command.Parameters.Add(new SqlParameter("@NextRetryAt", SqlDbType.DateTimeOffset) { Value = nextRetryAt });
-        command.Parameters.Add(new SqlParameter("@LastError", SqlDbType.NVarChar, -1) { Value = (object?)error ?? DBNull.Value });
-        command.Parameters.Add(new SqlParameter("@Id", SqlDbType.UniqueIdentifier) { Value = messageId });
-        command.Parameters.Add(new SqlParameter("@LockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy });
-
-        return await command.ExecuteNonQueryAsync(ct) > 0;
-    }
-
-    public async Task<bool> MarkAsDeadLetteredAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
-    {
-        var schema = _options.SchemaName;
-        var sql = $"""
-            UPDATE [{schema}].[OutboxMessages]
-            SET [Status] = @Status,
-                [LockedUntil] = NULL,
-                [LockedBy] = NULL
-            WHERE [Id] = @Id AND [LockedBy] = @LockedBy
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@Status", SqlDbType.Int) { Value = (int)MessageStatus.DeadLettered });
-        command.Parameters.Add(new SqlParameter("@Id", SqlDbType.UniqueIdentifier) { Value = messageId });
-        command.Parameters.Add(new SqlParameter("@LockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy });
-
-        return await command.ExecuteNonQueryAsync(ct) > 0;
-    }
-
-    public async Task<OutboxMessage?> TryLockByIdAsync(
+    private async Task<OutboxMessage?> TryLockAsync(
         Guid messageId,
         TimeSpan visibilityTimeout,
         string lockedBy,
-        CancellationToken ct = default)
+        bool explicitDispatch,
+        CancellationToken ct)
     {
-        var schema = _options.SchemaName;
-        var timeoutSeconds = (int)visibilityTimeout.TotalSeconds;
-
-        var sql = $"""
-            UPDATE [{schema}].[OutboxMessages]
-            SET [Status]      = @ProcessingStatus,
-                [LockedUntil] = DATEADD(SECOND, @TimeoutSeconds, SYSDATETIMEOFFSET()),
-                [LockedBy]    = @LockedBy
-            OUTPUT
-                INSERTED.[Id], INSERTED.[EventType], INSERTED.[Payload],
-                INSERTED.[CorrelationId], INSERTED.[TraceId], INSERTED.[Status],
-                INSERTED.[RetryCount], INSERTED.[CreatedAt], INSERTED.[ProcessedAt],
-                INSERTED.[LockedUntil], INSERTED.[LockedBy], INSERTED.[NextRetryAt],
-                INSERTED.[LastError], INSERTED.[Headers],
-                INSERTED.[TenantId], INSERTED.[UserId], INSERTED.[EntityId]
-            WHERE [Id]     = @Id
-              AND [Status] = @PendingStatus
-              AND ([LockedUntil] IS NULL OR [LockedUntil] < SYSDATETIMEOFFSET())
-              AND ([NextRetryAt] IS NULL OR [NextRetryAt] <= SYSDATETIMEOFFSET())
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@Id",               SqlDbType.UniqueIdentifier) { Value = messageId });
-        command.Parameters.Add(new SqlParameter("@ProcessingStatus", SqlDbType.Int)              { Value = (int)MessageStatus.Processing });
-        command.Parameters.Add(new SqlParameter("@PendingStatus",    SqlDbType.Int)              { Value = (int)MessageStatus.Pending });
-        command.Parameters.Add(new SqlParameter("@TimeoutSeconds",   SqlDbType.Int)              { Value = timeoutSeconds });
-        command.Parameters.Add(new SqlParameter("@LockedBy",         SqlDbType.NVarChar, 256)   { Value = lockedBy });
-
-        await using var reader = await command.ExecuteReaderAsync(ct);
-        if (await reader.ReadAsync(ct))
-            return OutboxMessageMapper.MapFromReader(reader);
-
-        return null;
+        var rows = await QueryMessagesAsync(
+            SqlServerOutboxSql.TryLockById(Schema, _options.EnableOrderedProcessing, explicitDispatch), ct,
+            P("@id", SqlDbType.UniqueIdentifier, messageId),
+            P("@processingStatus", SqlDbType.Int, (int)MessageStatus.Processing),
+            P("@pendingStatus", SqlDbType.Int, (int)MessageStatus.Pending),
+            P("@visibilityTimeoutSeconds", SqlDbType.Int, (int)visibilityTimeout.TotalSeconds),
+            P("@lockedBy", SqlDbType.NVarChar, lockedBy, 256));
+        return rows.Count > 0 ? rows[0] : null;
     }
 
-    public async Task<bool> IsLockHeldAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
+    // Every transition is fenced on (LockedBy = token AND Status = Processing).
+    private Task<int> TransitionAsync(Guid messageId, string lockedBy, string setClause, CancellationToken ct, params SqlParameter[] extra)
     {
-        var schema = _options.SchemaName;
         var sql = $"""
+            UPDATE [{Schema}].[OutboxMessages]
+            SET {setClause},
+                [LockedUntil] = NULL,
+                [LockedBy] = NULL
+            WHERE [Id] = @id AND [LockedBy] = @lockedBy AND [Status] = @processingStatus
+            """;
+        var ps = new List<SqlParameter>
+        {
+            P("@id", SqlDbType.UniqueIdentifier, messageId),
+            P("@lockedBy", SqlDbType.NVarChar, lockedBy, 256),
+            P("@processingStatus", SqlDbType.Int, (int)MessageStatus.Processing),
+        };
+        ps.AddRange(extra);
+        return ExecuteAsync(sql, ct, ps.ToArray());
+    }
+
+    public async Task<bool> MarkAsProcessedAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
+        => await TransitionAsync(messageId, lockedBy,
+            "[Status] = @status, [ProcessedAt] = SYSDATETIMEOFFSET()", ct,
+            P("@status", SqlDbType.Int, (int)MessageStatus.Delivered)) > 0;
+
+    public async Task<bool> MarkAsFailedAsync(Guid messageId, string lockedBy, string error, CancellationToken ct = default)
+        => await TransitionAsync(messageId, lockedBy,
+            "[Status] = @status, [LastError] = @lastError", ct,
+            P("@status", SqlDbType.Int, (int)MessageStatus.Failed),
+            P("@lastError", SqlDbType.NVarChar, error, -1)) > 0;
+
+    public async Task<bool> IncrementRetryAsync(Guid messageId, string lockedBy, DateTimeOffset nextRetryAt, string? error = null, CancellationToken ct = default)
+        => await TransitionAsync(messageId, lockedBy,
+            "[Status] = @status, [RetryCount] = [RetryCount] + 1, [NextRetryAt] = @nextRetryAt, [LastError] = @lastError", ct,
+            P("@status", SqlDbType.Int, (int)MessageStatus.Pending),
+            P("@nextRetryAt", SqlDbType.DateTimeOffset, nextRetryAt),
+            P("@lastError", SqlDbType.NVarChar, error, -1)) > 0;
+
+    public async Task<bool> MarkAsDeadLetteredAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
+        => await TransitionAsync(messageId, lockedBy,
+            "[Status] = @status, [ProcessedAt] = SYSDATETIMEOFFSET()", ct,
+            P("@status", SqlDbType.Int, (int)MessageStatus.DeadLettered)) > 0;
+
+    public Task<bool> IsLockHeldAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
+        => WithCommandAsync($"""
             SELECT CASE WHEN EXISTS (
-                SELECT 1 FROM [{schema}].[OutboxMessages]
-                WHERE [Id] = @Id
-                  AND [LockedBy] = @LockedBy
-                  AND [Status] = @ProcessingStatus
-                  AND [LockedUntil] IS NOT NULL
+                SELECT 1 FROM [{Schema}].[OutboxMessages]
+                WHERE [Id] = @id AND [LockedBy] = @lockedBy AND [Status] = @processingStatus
                   AND [LockedUntil] > SYSDATETIMEOFFSET()
             ) THEN 1 ELSE 0 END
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@Id", SqlDbType.UniqueIdentifier) { Value = messageId });
-        command.Parameters.Add(new SqlParameter("@LockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy });
-        command.Parameters.Add(new SqlParameter("@ProcessingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Processing });
-
-        return (int)(await command.ExecuteScalarAsync(ct))! == 1;
-    }
+            """,
+            async c => (int)(await c.ExecuteScalarAsync(ct))! == 1, ct,
+            P("@id", SqlDbType.UniqueIdentifier, messageId),
+            P("@lockedBy", SqlDbType.NVarChar, lockedBy, 256),
+            P("@processingStatus", SqlDbType.Int, (int)MessageStatus.Processing));
 
     public async Task ReleaseExpiredLocksAsync(CancellationToken ct = default)
     {
-        var schema = _options.SchemaName;
-        // Do NOT increment RetryCount here — expired lock = infrastructure failure,
-        // not a delivery failure. See EfCoreOutboxStore.ReleaseExpiredLocksAsync.
-        var sql = $"""
-            UPDATE [{schema}].[OutboxMessages]
-            SET [Status] = @PendingStatus,
-                [LockedUntil] = NULL,
-                [LockedBy] = NULL
-            WHERE [Status] = @ProcessingStatus
-              AND [LockedUntil] IS NOT NULL
-              AND [LockedUntil] < SYSDATETIMEOFFSET()
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@PendingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Pending });
-        command.Parameters.Add(new SqlParameter("@ProcessingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Processing });
-
-        var released = await command.ExecuteNonQueryAsync(ct);
+        // Do NOT increment RetryCount: an expired lease is an infrastructure failure.
+        var released = await ExecuteAsync($"""
+            UPDATE [{Schema}].[OutboxMessages]
+            SET [Status] = @pendingStatus, [LockedUntil] = NULL, [LockedBy] = NULL
+            WHERE [Status] = @processingStatus AND [LockedUntil] < SYSDATETIMEOFFSET()
+            """, ct,
+            P("@pendingStatus", SqlDbType.Int, (int)MessageStatus.Pending),
+            P("@processingStatus", SqlDbType.Int, (int)MessageStatus.Processing));
 
         if (released > 0)
             _logger.LogWarning("Released {Count} expired message locks", released);
@@ -368,27 +195,141 @@ internal sealed class DirectSqlOutboxStore : IOutboxStore
 
     public async Task<int> PurgeProcessedMessagesAsync(DateTimeOffset olderThan, CancellationToken ct = default)
     {
-        var schema = _options.SchemaName;
-        var sql = $"""
-            DELETE FROM [{schema}].[OutboxMessages]
-            WHERE [Status] IN (@DeliveredStatus, @DeadLetteredStatus)
-              AND [CreatedAt] < @OlderThan
-            """;
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.Parameters.Add(new SqlParameter("@DeliveredStatus", SqlDbType.Int) { Value = (int)MessageStatus.Delivered });
-        command.Parameters.Add(new SqlParameter("@DeadLetteredStatus", SqlDbType.Int) { Value = (int)MessageStatus.DeadLettered });
-        command.Parameters.Add(new SqlParameter("@OlderThan", SqlDbType.DateTimeOffset) { Value = olderThan });
-
-        var deleted = await command.ExecuteNonQueryAsync(ct);
+        var deleted = await ExecuteAsync($"""
+            DELETE FROM [{Schema}].[OutboxMessages]
+            WHERE [Status] IN (@deliveredStatus, @deadLetteredStatus) AND [CreatedAt] < @olderThan
+            """, ct,
+            P("@deliveredStatus", SqlDbType.Int, (int)MessageStatus.Delivered),
+            P("@deadLetteredStatus", SqlDbType.Int, (int)MessageStatus.DeadLettered),
+            P("@olderThan", SqlDbType.DateTimeOffset, olderThan));
 
         if (deleted > 0)
             _logger.LogInformation("Purged {Count} processed/dead-lettered outbox messages older than {OlderThan}", deleted, olderThan);
-
         return deleted;
+    }
+
+    // ── IOutboxAdminStore ────────────────────────────────────────────────────
+
+    public Task<OutboxStatistics> GetStatisticsAsync(CancellationToken ct = default)
+        => WithCommandAsync($"""
+            SELECT
+                SUM(CASE WHEN [Status] = 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN [Status] = 1 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN [Status] = 4 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN [Status] = 5 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN [Status] = 0 AND [NextRetryAt] > SYSDATETIMEOFFSET() THEN 1 ELSE 0 END),
+                MIN(CASE WHEN [Status] IN (0, 1) THEN [CreatedAt] END)
+            FROM [{Schema}].[OutboxMessages]
+            WHERE [Status] <> 3
+            """,
+            async c =>
+            {
+                await using var r = await c.ExecuteReaderAsync(ct);
+                await r.ReadAsync(ct);
+                long L(int i) => r.IsDBNull(i) ? 0 : Convert.ToInt64(r.GetValue(i));
+                return new OutboxStatistics(L(0), L(1), L(2), L(3), L(4),
+                    r.IsDBNull(5) ? null : r.GetDateTimeOffset(5));
+            }, ct);
+
+    public async Task<OutboxMessage?> GetMessageAsync(Guid messageId, CancellationToken ct = default)
+    {
+        var rows = await QueryMessagesAsync(
+            $"SELECT * FROM [{Schema}].[OutboxMessages] WHERE [Id] = @id", ct,
+            P("@id", SqlDbType.UniqueIdentifier, messageId));
+        return rows.Count > 0 ? rows[0] : null;
+    }
+
+    public async Task<IReadOnlyList<OutboxMessage>> GetMessagesAsync(
+        MessageStatus status, int limit = 50, DateTimeOffset? createdBefore = null, CancellationToken ct = default)
+        => await QueryMessagesAsync($"""
+            SELECT TOP (@limit) * FROM [{Schema}].[OutboxMessages]
+            WHERE [Status] = @status AND (@before IS NULL OR [CreatedAt] < @before)
+            ORDER BY [CreatedAt] DESC, [Id] DESC
+            """, ct,
+            P("@limit", SqlDbType.Int, Math.Clamp(limit, 1, 1000)),
+            P("@status", SqlDbType.Int, (int)status),
+            P("@before", SqlDbType.DateTimeOffset, createdBefore));
+
+    public async Task<int> RequeueAsync(IReadOnlyCollection<Guid> messageIds, CancellationToken ct = default)
+    {
+        if (messageIds.Count == 0) return 0;
+
+        // One batch, one transaction: delete non-successful attempts (fresh per-subscription
+        // budgets, successes kept so they are never re-delivered), then reset the messages.
+        var updated = await WithCommandAsync($"""
+            SET XACT_ABORT ON;
+            BEGIN TRAN;
+            DECLARE @targets TABLE ([Id] uniqueidentifier PRIMARY KEY);
+            INSERT INTO @targets ([Id])
+                SELECT m.[Id] FROM [{Schema}].[OutboxMessages] m WITH (UPDLOCK)
+                WHERE m.[Id] IN (SELECT DISTINCT CAST([value] AS uniqueidentifier) FROM OPENJSON(@ids))
+                  AND m.[Status] IN (@failed, @deadLettered);
+            DELETE d FROM [{Schema}].[DeliveryAttempts] d
+                INNER JOIN @targets t ON t.[Id] = d.[OutboxMessageId]
+                WHERE d.[Status] <> @success;
+            UPDATE m SET [Status] = @pending, [RetryCount] = 0, [NextRetryAt] = NULL, [LastError] = NULL,
+                         [ProcessedAt] = NULL, [LockedUntil] = NULL, [LockedBy] = NULL
+                FROM [{Schema}].[OutboxMessages] m INNER JOIN @targets t ON t.[Id] = m.[Id];
+            SELECT @@ROWCOUNT;
+            COMMIT;
+            """,
+            async c => Convert.ToInt32(await c.ExecuteScalarAsync(ct)), ct,
+            P("@ids", SqlDbType.NVarChar, System.Text.Json.JsonSerializer.Serialize(messageIds), -1),
+            P("@failed", SqlDbType.Int, (int)MessageStatus.Failed),
+            P("@deadLettered", SqlDbType.Int, (int)MessageStatus.DeadLettered),
+            P("@success", SqlDbType.Int, (int)DeliveryStatus.Success),
+            P("@pending", SqlDbType.Int, (int)MessageStatus.Pending));
+
+        if (updated > 0)
+        {
+            OutboxMetrics.MessagesRequeued.Add(updated);
+            _logger.LogInformation("Requeued {Count} outbox message(s)", updated);
+        }
+        return updated;
+    }
+}
+
+/// <summary>Multi-row parameterised INSERT for outbox messages (one round-trip per batch).</summary>
+internal static class OutboxInsertCommand
+{
+    // SQL Server allows 2100 parameters per command; 13 per row.
+    public const int MaxRowsPerCommand = 150;
+
+    public static SqlCommand Build(SqlConnection connection, SqlTransaction? transaction, string schema, IReadOnlyList<OutboxMessage> messages)
+    {
+        if (messages.Count > MaxRowsPerCommand)
+            throw new ArgumentException($"At most {MaxRowsPerCommand} messages per command.", nameof(messages));
+
+        var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        var sb = new System.Text.StringBuilder($"""
+            INSERT INTO [{schema}].[OutboxMessages]
+                ([Id], [EventType], [Payload], [CorrelationId], [TraceId], [Status], [RetryCount], [CreatedAt], [Headers], [TenantId], [UserId], [EntityId], [NextRetryAt])
+            VALUES
+            """);
+
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var m = messages[i];
+            sb.Append(i == 0 ? "\n" : ",\n");
+            sb.Append($"(@id{i}, @et{i}, @pl{i}, @co{i}, @tr{i}, @st{i}, @rc{i}, @ca{i}, @hd{i}, @tn{i}, @us{i}, @en{i}, @nr{i})");
+            command.Parameters.Add(new SqlParameter($"@id{i}", SqlDbType.UniqueIdentifier) { Value = m.Id });
+            command.Parameters.Add(new SqlParameter($"@et{i}", SqlDbType.NVarChar, 256) { Value = m.EventType });
+            command.Parameters.Add(new SqlParameter($"@pl{i}", SqlDbType.NVarChar, -1) { Value = m.Payload });
+            command.Parameters.Add(new SqlParameter($"@co{i}", SqlDbType.NVarChar, 128) { Value = (object?)m.CorrelationId ?? DBNull.Value });
+            command.Parameters.Add(new SqlParameter($"@tr{i}", SqlDbType.NVarChar, 128) { Value = (object?)m.TraceId ?? DBNull.Value });
+            command.Parameters.Add(new SqlParameter($"@st{i}", SqlDbType.Int) { Value = (int)m.Status });
+            command.Parameters.Add(new SqlParameter($"@rc{i}", SqlDbType.Int) { Value = m.RetryCount });
+            command.Parameters.Add(new SqlParameter($"@ca{i}", SqlDbType.DateTimeOffset) { Value = m.CreatedAt });
+            command.Parameters.Add(new SqlParameter($"@hd{i}", SqlDbType.NVarChar, -1)
+                { Value = m.Headers is null ? DBNull.Value : System.Text.Json.JsonSerializer.Serialize(m.Headers) });
+            command.Parameters.Add(new SqlParameter($"@tn{i}", SqlDbType.NVarChar, 256) { Value = (object?)m.TenantId ?? DBNull.Value });
+            command.Parameters.Add(new SqlParameter($"@us{i}", SqlDbType.NVarChar, 256) { Value = (object?)m.UserId ?? DBNull.Value });
+            command.Parameters.Add(new SqlParameter($"@en{i}", SqlDbType.NVarChar, 256) { Value = (object?)m.EntityId ?? DBNull.Value });
+            command.Parameters.Add(new SqlParameter($"@nr{i}", SqlDbType.DateTimeOffset) { Value = (object?)m.NextRetryAt ?? DBNull.Value });
+        }
+
+        command.CommandText = sb.ToString();
+        return command;
     }
 }

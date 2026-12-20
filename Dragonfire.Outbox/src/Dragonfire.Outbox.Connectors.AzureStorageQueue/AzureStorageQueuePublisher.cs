@@ -36,7 +36,10 @@ internal sealed class AzureStorageQueuePublisher : IMessagePublisher
             CorrelationId = message.CorrelationId,
             TraceId = message.TraceId,
             Headers = message.Headers,
-            CreatedAt = message.CreatedAt
+            CreatedAt = message.CreatedAt,
+            TenantId = message.TenantId,
+            UserId = message.UserId,
+            EntityId = message.EntityId
         };
 
         var json = JsonSerializer.Serialize(envelope);
@@ -61,4 +64,8 @@ internal sealed class QueueMessageEnvelope
     public string? TraceId { get; set; }
     public Dictionary<string, string>? Headers { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
+    public string? TenantId { get; set; }
+    public string? UserId { get; set; }
+    /// <summary>Ordering key: consumers that need per-entity order must process same-EntityId messages sequentially.</summary>
+    public string? EntityId { get; set; }
 }

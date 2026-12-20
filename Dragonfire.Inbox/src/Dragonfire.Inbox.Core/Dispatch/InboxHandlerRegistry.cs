@@ -14,9 +14,16 @@ internal sealed class InboxHandlerRegistry : IInboxHandlerRegistry
 
     public InboxHandlerRegistry(IEnumerable<InboxHandlerRegistration> registrations)
     {
+        // OrderBy is stable: equal Order values keep registration order.
         _registrations = registrations
             .OrderBy(r => r.Order)
             .ToList();
+
+        var errors = ValidateRegistrations(_registrations);
+        if (errors.Count > 0)
+            throw new InvalidOperationException(
+                "Invalid inbox handler registrations: " + string.Join(" ", errors));
+
         _cache = new ConcurrentDictionary<MatchKey, IReadOnlyList<InboxHandlerRegistration>>();
     }
 
@@ -36,6 +43,48 @@ internal sealed class InboxHandlerRegistry : IInboxHandlerRegistry
             }
             return matches is null ? Empty : matches;
         }, _registrations);
+    }
+
+    /// <summary>
+    /// Startup checks. Two registrations sharing a <c>HandlerName</c> whose subscriptions can
+    /// match the same message would share attempt records — the second would see the first's
+    /// success and silently never run. That is always a configuration error.
+    /// </summary>
+    internal static List<string> ValidateRegistrations(IReadOnlyList<InboxHandlerRegistration> registrations)
+    {
+        var errors = new List<string>();
+        foreach (var r in registrations)
+        {
+            if (string.IsNullOrWhiteSpace(r.HandlerName))
+                errors.Add($"Handler {r.HandlerType.FullName} has an empty HandlerName.");
+            else if (r.HandlerName.Length > 512)
+                errors.Add($"Handler name '{r.HandlerName[..64]}…' exceeds 512 characters.");
+            if (!r.UseDefaultMaxRetries && r.MaxRetries < 1)
+                errors.Add($"Handler '{r.HandlerName}': MaxRetries must be >= 1.");
+            if (r.Timeout is { } t && t <= TimeSpan.Zero)
+                errors.Add($"Handler '{r.HandlerName}': Timeout must be positive.");
+            if (r.MaxConcurrency is < 1)
+                errors.Add($"Handler '{r.HandlerName}': MaxConcurrency must be >= 1.");
+        }
+
+        foreach (var group in registrations.GroupBy(r => r.HandlerName, StringComparer.OrdinalIgnoreCase))
+        {
+            var list = group.ToList();
+            for (var i = 0; i < list.Count; i++)
+            for (var j = i + 1; j < list.Count; j++)
+            {
+                var overlaps = list[i].GetSubscriptions()
+                    .SelectMany(a => list[j].GetSubscriptions().Select(b => (A: a, B: b)))
+                    .Where(p => p.A.CouldOverlap(p.B))
+                    .Take(1)
+                    .ToList();
+                if (overlaps.Count > 0)
+                    errors.Add(
+                        $"Handler name '{group.Key}' is registered more than once for overlapping events " +
+                        $"({overlaps[0].A} vs {overlaps[0].B}). Give each registration a distinct, stable name with WithName(...).");
+            }
+        }
+        return errors;
     }
 
     private readonly record struct MatchKey(string ProviderKey, string EventType)

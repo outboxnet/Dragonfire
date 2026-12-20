@@ -39,4 +39,10 @@ public sealed class HomeController : Controller
         };
         return View(vm);
     }
+
+    // /Error — target of UseExceptionHandler("/Error") outside Development. No HTTP-method
+    // attribute on purpose: the handler re-executes with the original request's method.
+    [Route("/Error")]
+    [ResponseCache(Duration = 0, Location = ResponseCacheLocation.None, NoStore = true)]
+    public IActionResult Error() => View();
 }

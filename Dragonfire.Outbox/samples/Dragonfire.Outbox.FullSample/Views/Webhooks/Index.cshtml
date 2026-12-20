@@ -1,0 +1,17 @@
+@model WebhookInbox
+@{ ViewData["Title"] = "Webhook receiver"; }
+<h3>Webhook receiver</h3>
+<div class="row g-3 mb-3">
+    <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Accepted (unique)</div><div class="stat text-success">@Model.SeenKeys.Count</div></div></div>
+    <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Duplicates ignored</div><div class="stat">@Model.Duplicates</div></div></div>
+    <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Rejected (bad signature)</div><div class="stat text-danger">@Model.Rejected</div></div></div>
+</div>
+<div class="card p-3">
+    <p>The outbox delivers to <span class="mono">POST /webhooks/receiver</span> in this app (<span class="mono">WebhooksController.Receive</span>), written the way your consumers should write theirs:</p>
+    <ol class="mb-0">
+        <li>Read the raw body and verify <span class="mono">X-Outbox-Signature-256</span> with <span class="mono">WebhookSignatureVerifier.Verify</span>. It is an HMAC over timestamp and body, so replays older than 5 minutes are rejected.</li>
+        <li>Dedupe on <span class="mono">X-Outbox-Message-Id</span> + <span class="mono">X-Outbox-Subscription-Id</span>, because delivery is at-least-once.</li>
+        <li>Acknowledge quickly with 2xx. Respond 429/503 with <span class="mono">Retry-After</span> to slow the sender down, or 4xx (400/410/422) to reject permanently.</li>
+    </ol>
+    <p class="mt-2 mb-0">Arrivals show up in <a asp-controller="Activity" asp-action="Index">live activity</a>.</p>
+</div>

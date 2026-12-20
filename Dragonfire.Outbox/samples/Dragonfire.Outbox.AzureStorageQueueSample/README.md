@@ -105,7 +105,8 @@ az storage queue list \
 ## Notes / gotchas
 
 - **`ProcessingMode = QueueMediated`** is required. The connector registers `IMessagePublisher`, but the processor only calls it when the option is set. Without it, the processor falls back to `IWebhookDeliverer` and your queue stays empty.
-- **No subscriptions table is needed.** Unlike the webhook delivery path, queue-mediated mode ignores `WebhookSubscription` entirely — there is exactly one queue per processor.
+- **No subscriptions table is needed.** Queue-mediated mode replaces every other target: webhook subscriptions and in-process handlers are not run. There is exactly one queue per processor, and the messages of a batch are sent to it one after another.
+- **Envelope fields.** Each queue message is JSON with `MessageId`, `EventType`, `Payload` (the event JSON as a string), `CorrelationId`, `TraceId`, `Headers`, `CreatedAt`, `TenantId`, `UserId` and `EntityId`. A queue does not preserve per-entity order by itself: consumers that need it must process messages with the same `EntityId` one at a time.
 - **At-least-once delivery.** The processor publishes, *then* marks the row processed. A crash between the two means the same message arrives in Azure twice. Your consumers must be idempotent on `MessageId`.
 - **Visibility timeout = 0** in `Program.cs`. Messages are immediately visible to receivers, since the durable copy lives in the outbox table — there's no need for a long invisibility window. If you crank this up, the consumer will wait that long after each enqueue before seeing the message.
 - **Queue name is fixed** — every event type goes to the same queue. If you want per-event-type fan-out, add a routing layer in front of the connector or implement `IMessagePublisher` yourself.

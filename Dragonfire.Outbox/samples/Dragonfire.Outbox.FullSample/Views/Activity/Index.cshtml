@@ -1,0 +1,11 @@
+@model IReadOnlyList<ActivityEntry>
+@{ ViewData["Title"] = "Live activity"; }
+<div class="d-flex justify-content-between align-items-center mb-2">
+    <h3>Live activity</h3>
+    <div>
+        @if (ViewBag.Live == true) { <a class="btn btn-sm btn-outline-secondary" asp-action="Index" asp-route-live="false">Pause auto-refresh</a> }
+        else { <a class="btn btn-sm btn-outline-primary" asp-action="Index" asp-route-live="true">Auto-refresh</a> }
+    </div>
+</div>
+<p class="text-muted small">Every handler invocation is recorded by <span class="mono">ActivityFeedMiddleware</span>, an <span class="mono">IOutboxHandlerMiddleware</span>, without any handler code. Webhook arrivals are recorded by the receiver.</p>
+<div class="card p-3"><partial name="_ActivityTable" model="Model" /></div>

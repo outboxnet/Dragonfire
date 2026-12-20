@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Dragonfire.Outbox.Sqlite</RootNamespace>
+    <Description>SQLite storage for Dragonfire.Outbox: stores, admin/redrive, ADO.NET and EF Core publishing (explicit and automatic capture). For single-node, edge, desktop, dev and test deployments.</Description>
+    <PackageTags>outbox;sqlite;transactional-outbox;efcore;ado-net</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Dragonfire.Outbox.Core\Dragonfire.Outbox.Core.csproj" />
+    <ProjectReference Include="..\Dragonfire.Outbox.EntityFrameworkCore\Dragonfire.Outbox.EntityFrameworkCore.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+  </ItemGroup>
+</Project>

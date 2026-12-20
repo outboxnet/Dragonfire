@@ -1,0 +1,47 @@
+@model OutboxIndexViewModel
+@{ ViewData["Title"] = "Outbox"; ViewBag.Live = Model.Live; }
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h3>Outbox</h3>
+    <div class="d-flex gap-2">
+        <a class="btn btn-sm btn-outline-secondary" asp-action="Index" asp-route-status="@Model.Status" asp-route-live="@(!Model.Live)">@(Model.Live ? "Pause" : "Auto-refresh")</a>
+        <form method="post" asp-action="RequeueAllDead"><button class="btn btn-sm btn-outline-danger" disabled="@(Model.Stats.DeadLettered == 0)">Redrive all dead letters (@Model.Stats.DeadLettered)</button></form>
+        <form method="post" asp-action="Purge" class="d-flex gap-1">
+            <input type="number" name="olderThanMinutes" value="60" class="form-control form-control-sm" style="width:80px" />
+            <button class="btn btn-sm btn-outline-secondary" title="Delete delivered/dead-lettered messages and attempts older than N minutes">Purge</button>
+        </form>
+    </div>
+</div>
+
+<ul class="nav nav-pills mb-3">
+    <li class="nav-item"><a class="nav-link @(Model.Status is null ? "active" : "")" asp-action="Index">All</a></li>
+    @foreach (var s in Enum.GetValues<MessageStatus>().Where(s => s != MessageStatus.Published))
+    {
+        var count = s switch
+        {
+            MessageStatus.Pending => Model.Stats.Pending, MessageStatus.Processing => Model.Stats.Processing,
+            MessageStatus.Failed => Model.Stats.Failed, MessageStatus.DeadLettered => Model.Stats.DeadLettered, _ => (long?)null
+        };
+        <li class="nav-item"><a class="nav-link @(Model.Status == s ? "active" : "")" asp-action="Index" asp-route-status="@s">@s @(count is null ? "" : $"({count})")</a></li>
+    }
+</ul>
+
+<div class="card p-3">
+<table class="table table-sm align-middle">
+    <thead><tr><th>Created</th><th>Id</th><th>Event</th><th>Status</th><th>Entity (partition)</th><th>Tenant</th><th>Retries</th><th>Next retry</th><th>Payload</th></tr></thead>
+    @foreach (var m in Model.Messages)
+    {
+        <tr>
+            <td class="text-nowrap">@Ui.Ago(m.CreatedAt)</td>
+            <td class="mono"><a asp-action="Details" asp-route-id="@m.Id">@Ui.Short(m.Id)</a></td>
+            <td class="mono">@m.EventType</td>
+            <td><span class="badge @Ui.Badge(m.Status)">@m.Status</span></td>
+            <td class="mono">@m.EntityId</td>
+            <td>@m.TenantId</td>
+            <td>@m.RetryCount</td>
+            <td class="text-nowrap">@(m.NextRetryAt is { } n && n > DateTimeOffset.UtcNow ? "in " + (n - DateTimeOffset.UtcNow).TotalSeconds.ToString("F0") + "s" : "")</td>
+            <td class="mono payload" title="@m.Payload">@m.Payload</td>
+        </tr>
+    }
+</table>
+@if (Model.Messages.Count == 0) { <p class="text-muted">No messages.</p> }
+</div>

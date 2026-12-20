@@ -80,7 +80,7 @@ public static class OrderEndpoints
             if (!tenant.IsResolved)
                 return Results.BadRequest(new { error = "X-Tenant-Id header is required." });
 
-            var count =  500;
+            var count = Math.Clamp(n ?? 5, 1, 50);
             var ids = new List<Guid>(count);
 
             for (var i = 0; i < count; i++)
@@ -193,7 +193,17 @@ public static class OrderEndpoints
 
     private static IResult RedirectBack(HttpContext http)
     {
+        // Only follow a Referer that points back at this app; anything else (missing, or a
+        // foreign host) falls back to /Outgoing so this endpoint can't be used as an open redirect.
         var referer = http.Request.Headers.Referer.ToString();
-        return Results.Redirect(string.IsNullOrEmpty(referer) ? "/Outgoing" : referer);
+        if (Uri.TryCreate(referer, UriKind.Absolute, out var uri) &&
+            string.Equals(uri.Authority, http.Request.Host.Value, StringComparison.OrdinalIgnoreCase) &&
+            uri.PathAndQuery.StartsWith('/') &&
+            !uri.PathAndQuery.StartsWith("//", StringComparison.Ordinal) &&
+            !uri.PathAndQuery.StartsWith("/\\", StringComparison.Ordinal))
+        {
+            return Results.LocalRedirect(uri.PathAndQuery);
+        }
+        return Results.LocalRedirect("/Outgoing");
     }
 }

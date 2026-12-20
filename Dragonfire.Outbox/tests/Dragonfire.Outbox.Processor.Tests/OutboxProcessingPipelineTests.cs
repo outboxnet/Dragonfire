@@ -384,4 +384,100 @@ public class OutboxProcessingPipelineTests
             Arg.Any<CancellationToken>());
         await _deliveryAttemptStore.DidNotReceive().SaveAttemptAsync(Arg.Any<DeliveryAttempt>(), Arg.Any<CancellationToken>());
     }
+
+    // ── Production-hardening behaviour ───────────────────────────────────────
+
+    private (OutboxMessage Message, WebhookSubscription Sub) SetupSingleMessage()
+    {
+        var message = new OutboxMessage
+        {
+            Id = Guid.NewGuid(), EventType = "order.placed", Payload = "{}",
+            Status = MessageStatus.Processing, CreatedAt = DateTimeOffset.UtcNow
+        };
+        var sub = new WebhookSubscription
+        {
+            Id = Guid.NewGuid(), EventType = "order.placed", WebhookUrl = "https://example.com",
+            Secret = "s", MaxRetries = 5
+        };
+        _outboxStore.LockNextBatchAsync(Arg.Any<int>(), Arg.Any<TimeSpan>(), Arg.Any<string>(), Arg.Any<IReadOnlySet<Guid>?>(), Arg.Any<CancellationToken>())
+            .Returns(new List<OutboxMessage> { message });
+        _subscriptionReader.GetForMessageAsync(message, Arg.Any<CancellationToken>())
+            .Returns(new List<WebhookSubscription> { sub });
+        return (message, sub);
+    }
+
+    [Fact]
+    public async Task PermanentFailure_DeadLettersWithoutRetry_AndRecordsDeadLetteredAttempt()
+    {
+        SetupMarkAsDeadLettered();
+        SetupNoDeliveryStates();
+        var (message, sub) = SetupSingleMessage();
+        _webhookDeliverer.DeliverAsync(message, sub, Arg.Any<Guid?>(), Arg.Any<CancellationToken>())
+            .Returns(new DeliveryResult(false, 410, null, "HTTP 410", 3) { IsPermanentFailure = true });
+
+        await CreatePipeline().ProcessBatchAsync();
+
+        await _outboxStore.Received(1).MarkAsDeadLetteredAsync(message.Id, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await _outboxStore.DidNotReceive().IncrementRetryAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<DateTimeOffset>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
+        await _deliveryAttemptStore.Received(1).SaveAttemptsAsync(
+            Arg.Is<IReadOnlyList<DeliveryAttempt>>(l => l.Single().Status == DeliveryStatus.DeadLettered), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task PreviouslyPermanentlyFailedSubscription_IsNotRetried()
+    {
+        SetupMarkAsDeadLettered();
+        var (message, sub) = SetupSingleMessage();
+        _deliveryAttemptStore.GetDeliveryStatesAsync(Arg.Any<Guid>(), Arg.Any<IReadOnlyList<Guid>>(), Arg.Any<CancellationToken>())
+            .Returns(new Dictionary<Guid, SubscriptionDeliveryState> { [sub.Id] = new(1, false, HasPermanentFailure: true) });
+
+        await CreatePipeline().ProcessBatchAsync();
+
+        await _webhookDeliverer.DidNotReceive().DeliverAsync(Arg.Any<OutboxMessage>(), Arg.Any<WebhookSubscription>(), Arg.Any<Guid?>(), Arg.Any<CancellationToken>());
+        await _outboxStore.Received(1).MarkAsDeadLetteredAsync(message.Id, Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RetryAfter_LongerThanPolicyDelay_IsHonoured()
+    {
+        SetupIncrementRetry();
+        SetupNoDeliveryStates();
+        _retryPolicy.GetNextDelay(Arg.Any<int>()).Returns(TimeSpan.FromSeconds(1));
+        var (message, sub) = SetupSingleMessage();
+        _webhookDeliverer.DeliverAsync(message, sub, Arg.Any<Guid?>(), Arg.Any<CancellationToken>())
+            .Returns(new DeliveryResult(false, 429, null, "HTTP 429", 3) { RetryAfter = TimeSpan.FromMinutes(2) });
+
+        var before = DateTimeOffset.UtcNow;
+        await CreatePipeline().ProcessBatchAsync();
+
+        await _outboxStore.Received(1).IncrementRetryAsync(message.Id, Arg.Any<string>(),
+            Arg.Is<DateTimeOffset>(t => t >= before.AddMinutes(2)), Arg.Any<string?>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task EachLeaseAcquisition_UsesAFreshFencingToken()
+    {
+        var tokens = new List<string>();
+        _outboxStore.LockNextBatchAsync(Arg.Any<int>(), Arg.Any<TimeSpan>(), Arg.Do<string>(t => tokens.Add(t)), Arg.Any<IReadOnlySet<Guid>?>(), Arg.Any<CancellationToken>())
+            .Returns(new List<OutboxMessage>());
+        _outboxStore.TryLockByIdAsync(Arg.Any<Guid>(), Arg.Any<TimeSpan>(), Arg.Do<string>(t => tokens.Add(t)), Arg.Any<CancellationToken>())
+            .Returns((OutboxMessage?)null);
+
+        var pipeline = CreatePipeline(new OutboxOptions { InstanceId = "node-1" });
+        await pipeline.ProcessBatchAsync();
+        await pipeline.ProcessBatchAsync();
+        await pipeline.TryProcessByIdAsync(Guid.NewGuid());
+
+        tokens.Should().HaveCount(3).And.OnlyHaveUniqueItems();
+        tokens.Should().AllSatisfy(t => t.Should().StartWith("node-1#"));
+    }
+
+    [Fact]
+    public async Task QueueMediated_WithoutPublisher_Throws()
+    {
+        SetupSingleMessage();
+        var pipeline = CreatePipeline(new OutboxOptions { ProcessingMode = ProcessingMode.QueueMediated });
+        var act = () => pipeline.ProcessBatchAsync();
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("*IMessagePublisher*");
+    }
 }

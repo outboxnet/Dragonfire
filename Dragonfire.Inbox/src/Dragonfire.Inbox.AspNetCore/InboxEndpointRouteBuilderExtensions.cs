@@ -9,6 +9,7 @@ using Dragonfire.Inbox.Interfaces;
 using Dragonfire.Inbox.Models;
 using Dragonfire.Inbox.Observability;
 using Dragonfire.Inbox.Options;
+using Dragonfire.Inbox.Publishing;
 
 namespace Dragonfire.Inbox.AspNetCore;
 
@@ -22,9 +23,9 @@ public static class InboxEndpointRouteBuilderExtensions
     /// <para>
     /// Response codes:
     /// <list type="bullet">
-    /// <item><description><c>202 Accepted</c> — new message accepted</description></item>
+    /// <item><description><c>202 Accepted</c> — new message(s) accepted (multi-event bodies return <c>messageIds</c>)</description></item>
     /// <item><description><c>200 OK</c> — duplicate of an already-received message (idempotent replay)</description></item>
-    /// <item><description><c>400 Bad Request</c> — provider rejected the request (bad signature, malformed body, etc.)</description></item>
+    /// <item><description><c>400 Bad Request</c> — provider rejected the request (bad signature, malformed body, too many events, etc.)</description></item>
     /// <item><description><c>404 Not Found</c> — no provider is registered under that key</description></item>
     /// <item><description><c>413 Payload Too Large</c> — body exceeded <see cref="InboxOptions.MaxBodyBytes"/></description></item>
     /// </list>
@@ -59,7 +60,7 @@ public static class InboxEndpointRouteBuilderExtensions
     {
         var sp = context.RequestServices;
         var registry = sp.GetRequiredService<IWebhookProviderRegistry>();
-        var publisher = sp.GetRequiredService<IInboxPublisher>();
+
         var inboxOptions = sp.GetRequiredService<IOptions<InboxOptions>>().Value;
         var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("Dragonfire.Inbox.Webhook");
 
@@ -125,26 +126,37 @@ public static class InboxEndpointRouteBuilderExtensions
             QueryString = context.Request.QueryString.HasValue ? context.Request.QueryString.Value : null
         };
 
-        var parse = await provider.ParseAsync(webhookContext, context.RequestAborted);
+        var receiver = sp.GetRequiredService<IInboxWebhookReceiver>();
+        var result = await receiver.ReceiveAsync(webhookContext, context.RequestAborted);
 
-        if (!parse.IsValid)
+        switch (result.Status)
         {
-            InboxMetrics.MessagesInvalid.Add(1,
-                new KeyValuePair<string, object?>("provider", providerKey));
+            case InboxWebhookReceiveStatus.ProviderNotFound:
+                return Results.NotFound(new { error = $"Unknown provider '{providerKey}'" });
 
-            logger.LogWarning(
-                "Webhook rejected by provider {ProviderKey}: {Reason}",
-                providerKey, parse.InvalidReason);
-
-            activity?.SetTag("inbox.valid", false);
-            activity?.SetTag("inbox.invalid_reason", parse.InvalidReason);
-
-            return Results.BadRequest(new { error = parse.InvalidReason ?? "Invalid webhook" });
+            case InboxWebhookReceiveStatus.Invalid:
+                activity?.SetTag("inbox.valid", false);
+                activity?.SetTag("inbox.invalid_reason", result.InvalidReason);
+                return Results.BadRequest(new { error = result.InvalidReason ?? "Invalid webhook" });
         }
 
-        var result = await publisher.PublishAsync(providerKey, parse, context.RequestAborted);
+        activity?.SetTag("inbox.valid", true);
 
-        if (result.IsDuplicate)
+        if (result.IsBatch)
+        {
+            var body = new
+            {
+                messageIds = result.Messages.Select(m => m.MessageId).ToArray(),
+                accepted = result.Messages.Count(m => !m.IsDuplicate),
+                duplicates = result.Messages.Count(m => m.IsDuplicate)
+            };
+            // All duplicates → 200 (idempotent replay); anything new → 202.
+            return result.Status == InboxWebhookReceiveStatus.Duplicate
+                ? Results.Ok(body)
+                : Results.Accepted(value: body);
+        }
+
+        if (result.Status == InboxWebhookReceiveStatus.Duplicate)
         {
             // 200 rather than 202 so providers that distinguish them see idempotent replay.
             return Results.Ok(new { messageId = result.MessageId, duplicate = true });

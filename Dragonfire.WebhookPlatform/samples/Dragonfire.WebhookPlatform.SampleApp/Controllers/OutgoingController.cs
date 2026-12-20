@@ -2,6 +2,7 @@ using Dragonfire.Outbox.EntityFrameworkCore;
 using Dragonfire.Outbox.Models;
 using Dragonfire.WebhookPlatform.SampleApp.Models;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace Dragonfire.WebhookPlatform.SampleApp.Controllers;
@@ -19,11 +20,21 @@ public sealed class OutgoingController : Controller
     {
         IQueryable<OutboxMessage> query = BuildFilteredQuery(filter);
 
-        var messages = await query
-            .AsNoTracking()
-            .OrderByDescending(m => m.CreatedAt)
-            .Take(PageSize)
-            .ToListAsync(ct);
+        List<OutboxMessage> messages;
+        try
+        {
+            messages = await query
+                .AsNoTracking()
+                .OrderByDescending(m => m.CreatedAt)
+                .Take(PageSize)
+                .ToListAsync(ct);
+        }
+        catch (SqlException ex) when (filter.HasJsonFilter)
+        {
+            // Malformed JSON path (SQL error 13607 etc.) — show it in the filter bar instead of a 500.
+            filter.Error = $"JSON filter rejected by SQL Server: {ex.Message}";
+            messages = [];
+        }
 
         var ids = messages.Select(m => m.Id).ToList();
 

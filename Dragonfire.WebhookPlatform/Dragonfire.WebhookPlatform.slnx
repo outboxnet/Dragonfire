@@ -2,6 +2,9 @@
   <Folder Name="/samples/">
     <Project Path="samples/Dragonfire.WebhookPlatform.SampleApp/Dragonfire.WebhookPlatform.SampleApp.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Dragonfire.WebhookPlatform.Tests/Dragonfire.WebhookPlatform.Tests.csproj" />
+  </Folder>
   <Folder Name="/refs/Outbox/">
     <Project Path="../Dragonfire.Outbox/src/Dragonfire.Outbox.Core/Dragonfire.Outbox.Core.csproj" />
     <Project Path="../Dragonfire.Outbox/src/Dragonfire.Outbox.Connectors.Webhook/Dragonfire.Outbox.Connectors.Webhook.csproj" />

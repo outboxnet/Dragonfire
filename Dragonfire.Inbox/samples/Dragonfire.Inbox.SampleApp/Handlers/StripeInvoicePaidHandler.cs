@@ -1,17 +1,18 @@
 using System.Text.Json.Serialization;
-using Dragonfire.Inbox.Extensions;
+using Dragonfire.Inbox.Attributes;
+using Dragonfire.Inbox.Dispatch;
 using Dragonfire.Inbox.Interfaces;
-using Dragonfire.Inbox.Models;
 
 namespace Dragonfire.Inbox.SampleApp.Handlers;
 
 /// <summary>
-/// Targeted handler for Stripe <c>invoice.paid</c>. Registered with
-/// <c>ForProvider("stripe").ForEvent("invoice.paid")</c>, so the dispatcher only invokes it
-/// for matching messages. Uses <see cref="InboxMessageExtensions.PayloadAs{T}"/> to
-/// deserialize into the handler-owned DTO.
+/// Typed handler for Stripe <c>invoice.paid</c>: the payload arrives already deserialized.
+/// Identity and retry budget come from <see cref="InboxHandlerAttribute"/>; the registration in
+/// Program.cs adds routing and a timeout. An unreadable payload is a permanent failure — this
+/// handler is dead-lettered for that message without pointless retries.
 /// </summary>
-public sealed class StripeInvoicePaidHandler : IInboxHandler
+[InboxHandler(Name = "billing.mark-invoice-paid", MaxRetries = 8)]
+public sealed class StripeInvoicePaidHandler : IInboxHandler<StripeEvent<StripeInvoice>>
 {
     private readonly ILogger<StripeInvoicePaidHandler> _logger;
 
@@ -20,20 +21,26 @@ public sealed class StripeInvoicePaidHandler : IInboxHandler
         _logger = logger;
     }
 
-    public Task HandleAsync(InboxMessage message, CancellationToken ct)
+    public Task HandleAsync(StripeEvent<StripeInvoice> payload, InboxHandlerContext context, CancellationToken ct)
     {
-        var evt = message.PayloadAs<StripeEvent>();
-        var invoice = evt?.Data?.Object;
+        var invoice = payload.Data?.Object;
+        if (invoice?.Id is null)
+            throw new InboxPermanentFailureException("invoice.paid without data.object.id");
 
         _logger.LogInformation(
-            "Stripe invoice.paid — invoice={InvoiceId} amount_paid={AmountPaid}",
-            invoice?.Id, invoice?.AmountPaid ?? 0L);
+            "[billing] invoice {InvoiceId} paid: {Amount} (attempt {Attempt}/{Max}, tenant {Tenant})",
+            invoice.Id, invoice.AmountPaid, context.AttemptNumber, context.MaxAttempts,
+            context.Items.TryGetValue("tenant", out var t) ? t : "-");
         return Task.CompletedTask;
     }
-
-    private sealed record StripeEvent([property: JsonPropertyName("data")] StripeData? Data);
-    private sealed record StripeData([property: JsonPropertyName("object")] StripeInvoice? Object);
-    private sealed record StripeInvoice(
-        [property: JsonPropertyName("id")] string? Id,
-        [property: JsonPropertyName("amount_paid")] long AmountPaid);
 }
+
+public sealed record StripeEvent<T>([property: JsonPropertyName("id")] string? Id,
+                                    [property: JsonPropertyName("data")] StripeData<T>? Data);
+
+public sealed record StripeData<T>([property: JsonPropertyName("object")] T? Object);
+
+public sealed record StripeInvoice(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("customer")] string? Customer,
+    [property: JsonPropertyName("amount_paid")] long AmountPaid);

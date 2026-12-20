@@ -26,6 +26,48 @@ public sealed record WebhookParseResult
     public Dictionary<string, string>? Headers { get; init; }
     public string? CorrelationId { get; init; }
 
+    /// <summary>
+    /// Non-null when one HTTP request carries several events (a batch webhook). Each entry is
+    /// a valid single-event result; they are persisted atomically as separate inbox messages,
+    /// deduplicated individually by their own <see cref="ProviderEventId"/> /
+    /// <see cref="ContentSha256"/>, and dispatched to handlers one event at a time.
+    /// </summary>
+    public IReadOnlyList<WebhookParseResult>? Events { get; init; }
+
+    /// <summary><c>true</c> when this result carries several events in <see cref="Events"/>.</summary>
+    public bool IsBatch => Events is not null;
+
+    /// <summary>
+    /// Creates a multi-event result. Every element must be a valid single-event result
+    /// (built with <see cref="Valid"/>). To additionally give a handler the whole batch,
+    /// include an "envelope" event carrying the original body under its own event type
+    /// (e.g. <c>acme.batch</c>) — it is persisted and deduplicated like any other event.
+    /// An empty sequence yields an <see cref="Invalid"/> result.
+    /// </summary>
+    public static WebhookParseResult Batch(IEnumerable<WebhookParseResult> events)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+        var list = events.ToList();
+        if (list.Count == 0)
+            return Invalid("Batch webhook contained no events");
+        foreach (var e in list)
+        {
+            if (e is null || !e.IsValid || e.IsBatch || string.IsNullOrEmpty(e.EventType))
+                throw new ArgumentException(
+                    "Every event in a batch must be a valid single-event WebhookParseResult with an EventType.",
+                    nameof(events));
+        }
+
+        return new WebhookParseResult
+        {
+            IsValid = true,
+            EventType = list[0].EventType,
+            Payload = list[0].Payload,
+            ContentSha256 = list[0].ContentSha256,
+            Events = list
+        };
+    }
+
     public static WebhookParseResult Invalid(string reason) =>
         new() { IsValid = false, InvalidReason = reason };
 

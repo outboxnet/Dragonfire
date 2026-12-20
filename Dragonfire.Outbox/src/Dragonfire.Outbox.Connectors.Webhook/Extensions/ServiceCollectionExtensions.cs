@@ -17,10 +17,14 @@ public static class ServiceCollectionExtensions
         builder.Services.Configure<WebhookDeliveryOptions>(o =>
         {
             o.HttpTimeout = options.HttpTimeout;
-            o.Retry.MaxRetries = options.Retry.MaxRetries;
-            o.Retry.BaseDelay = options.Retry.BaseDelay;
-            o.Retry.MaxDelay = options.Retry.MaxDelay;
-            o.Retry.JitterFactor = options.Retry.JitterFactor;
+            o.Retry = options.Retry;
+            o.NonRetryableStatusCodes = options.NonRetryableStatusCodes;
+            o.HonorRetryAfter = options.HonorRetryAfter;
+            o.MaxRetryAfter = options.MaxRetryAfter;
+            o.MaxResponseBodyBytes = options.MaxResponseBodyBytes;
+            o.BlockPrivateNetworks = options.BlockPrivateNetworks;
+            o.RequireHttps = options.RequireHttps;
+            o.SendTimestampedSignature = options.SendTimestampedSignature;
         });
 
         builder.Services.Configure<RetryPolicyOptions>(o =>
@@ -32,12 +36,25 @@ public static class ServiceCollectionExtensions
         });
 
         builder.Services.AddHttpClient<IWebhookDeliverer, HttpWebhookDeliverer>(client =>
-        {
-            // Disable the global HttpClient timeout. Each request is controlled by
-            // a per-subscription CancellationToken (subscription.Timeout via CancelAfter)
-            // so a too-small global timeout would fire the wrong exception type.
-            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
-        });
+            {
+                // Per-request timeouts come from subscription.Timeout (CancelAfter); a global
+                // timeout would fire with the wrong exception type.
+                client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+            })
+            .ConfigurePrimaryHttpMessageHandler(() =>
+            {
+                var handler = new SocketsHttpHandler
+                {
+                    // Recycle connections so DNS changes (blue/green, failover) are picked up.
+                    PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+                    PooledConnectionIdleTimeout = TimeSpan.FromMinutes(1),
+                    MaxConnectionsPerServer = 256,
+                    AutomaticDecompression = System.Net.DecompressionMethods.All,
+                };
+                if (options.BlockPrivateNetworks)
+                    handler.ConnectCallback = NetworkGuard.ConnectPublicOnlyAsync;
+                return handler;
+            });
 
         builder.Services.AddSingleton<IRetryPolicy, ExponentialBackoffRetryPolicy>();
 
