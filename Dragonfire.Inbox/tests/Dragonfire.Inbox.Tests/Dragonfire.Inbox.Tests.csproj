@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Dragonfire.Inbox.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Xunit.SkippableFact" />
+    <PackageReference Include="FluentAssertions" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Dragonfire.Inbox.Core\Dragonfire.Inbox.Core.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Inbox.Processor\Dragonfire.Inbox.Processor.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Inbox.Providers\Dragonfire.Inbox.Providers.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Inbox.EntityFrameworkCore\Dragonfire.Inbox.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Inbox.AspNetCore\Dragonfire.Inbox.AspNetCore.csproj" />
+  </ItemGroup>
+
+</Project>

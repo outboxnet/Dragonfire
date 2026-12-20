@@ -4,12 +4,14 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Dragonfire.Outbox.Interfaces;
+using Dragonfire.Outbox.Internal;
 using Dragonfire.Outbox.Models;
+using Dragonfire.Outbox.Observability;
 using Dragonfire.Outbox.Options;
 
 namespace Dragonfire.Outbox.EntityFrameworkCore.Stores;
 
-internal sealed class EfCoreOutboxStore : IOutboxStore
+internal sealed class EfCoreOutboxStore : IOutboxStore, IOutboxAdminStore
 {
     private readonly OutboxDbContext _dbContext;
     private readonly OutboxOptions _options;
@@ -27,6 +29,7 @@ internal sealed class EfCoreOutboxStore : IOutboxStore
 
     public async Task SaveMessageAsync(OutboxMessage message, CancellationToken ct = default)
     {
+        if (message.Id == Guid.Empty) message.Id = SequentialGuid.NewGuid();
         _dbContext.OutboxMessages.Add(message);
         await _dbContext.SaveChangesAsync(ct);
     }
@@ -38,235 +41,130 @@ internal sealed class EfCoreOutboxStore : IOutboxStore
        IReadOnlySet<Guid>? skipIds = null,
        CancellationToken ct = default)
     {
-        var schema = _options.SchemaName;
-        var visibilityTimeoutSeconds = (int)visibilityTimeout.TotalSeconds;
+        var hasTenant = _options.TenantFilter is not null;
+        var hasSkip = skipIds is { Count: > 0 };
+        var sql = SqlServerOutboxSql.LockNextBatch(_options.SchemaName, _options.EnableOrderedProcessing, hasTenant, hasSkip);
 
-        var tenantFilterClause = _options.TenantFilter is not null
-            ? "AND m.[TenantId] = @tenantFilter"
-            : string.Empty;
-
-        // Exclude IDs currently being processed by the hot path on this instance.
-        // Prevents a cold-path lock attempt from racing against a concurrent hot-path
-        // TryLockByIdAsync for the same row. The DB lock gate (UPDLOCK + READPAST)
-        // already makes dual delivery impossible, but this eliminates the wasted
-        // round-trip entirely.
-        var skipIdsClause = skipIds is { Count: > 0 }
-            ? "AND m.[Id] NOT IN (SELECT CAST([value] AS uniqueidentifier) FROM OPENJSON(@skipJson))"
-            : string.Empty;
-
-        // Null-safe partition equality: (a = b) OR (a IS NULL AND b IS NULL)
-        var orderingClause = _options.EnableOrderedProcessing
-            ? $"""
-
-              AND (
-                (m.[TenantId] IS NULL AND m.[UserId] IS NULL AND m.[EntityId] IS NULL)
-                OR NOT EXISTS (
-                    SELECT 1 FROM [{schema}].[OutboxMessages] m2 WITH (READCOMMITTEDLOCK)
-                    WHERE m2.[Status] = @processingStatus
-                      AND m2.[LockedUntil] > SYSDATETIMEOFFSET()
-                      AND (m2.[TenantId] = m.[TenantId] OR (m2.[TenantId] IS NULL AND m.[TenantId] IS NULL))
-                      AND (m2.[UserId]   = m.[UserId]   OR (m2.[UserId]   IS NULL AND m.[UserId]   IS NULL))
-                      AND (m2.[EntityId] = m.[EntityId] OR (m2.[EntityId] IS NULL AND m.[EntityId] IS NULL))
-                      AND m2.[Id] != m.[Id]
-                )
-              )
-              """
-            : string.Empty;
-
-        // Use a CTE to guarantee ORDER BY is respected when selecting the batch.
-        // Plain UPDATE TOP(n) ... ORDER BY does not guarantee which rows are picked.
-        var sql = $"""
-            WITH Candidates AS (
-                SELECT TOP (@batchSize) m.[Id]
-                FROM [{schema}].[OutboxMessages] m WITH (UPDLOCK, READPAST)
-                WHERE m.[Status] IN (@pendingStatus, @processingStatus)
-                  AND (m.[LockedUntil] IS NULL OR m.[LockedUntil] < SYSDATETIMEOFFSET())
-                  AND (m.[NextRetryAt] IS NULL OR m.[NextRetryAt] <= SYSDATETIMEOFFSET())
-                  {tenantFilterClause}
-                  {skipIdsClause}
-                {orderingClause}
-                ORDER BY m.[CreatedAt]
-            )
-            UPDATE m
-            SET
-                m.[Status] = @processingStatus,
-                m.[LockedUntil] = DATEADD(SECOND, @visibilityTimeoutSeconds, SYSDATETIMEOFFSET()),
-                m.[LockedBy] = @lockedBy
-            OUTPUT
-                INSERTED.[Id],
-                INSERTED.[EventType],
-                INSERTED.[Payload],
-                INSERTED.[CorrelationId],
-                INSERTED.[TraceId],
-                INSERTED.[Status],
-                INSERTED.[RetryCount],
-                INSERTED.[CreatedAt],
-                INSERTED.[ProcessedAt],
-                INSERTED.[LockedUntil],
-                INSERTED.[LockedBy],
-                INSERTED.[NextRetryAt],
-                INSERTED.[LastError],
-                INSERTED.[Headers],
-                INSERTED.[TenantId],
-                INSERTED.[UserId],
-                INSERTED.[EntityId]
-            FROM [{schema}].[OutboxMessages] m
-            INNER JOIN Candidates c ON c.[Id] = m.[Id]
-            """;
-
-        // Build parameter list conditionally: @tenantFilter must NOT be declared when
-        // tenantFilterClause is empty — sp_executesql rejects unused declared parameters,
-        // which corrupts binding for all subsequent parameters (@pendingStatus, etc.).
+        // Only declare parameters that appear in the SQL text: sp_executesql rejects unused ones.
         var sqlParams = new List<SqlParameter>
         {
-            new SqlParameter("@batchSize",              SqlDbType.Int)      { Value = batchSize },
-            new SqlParameter("@processingStatus",       SqlDbType.Int)      { Value = (int)MessageStatus.Processing },
-            new SqlParameter("@pendingStatus",          SqlDbType.Int)      { Value = (int)MessageStatus.Pending },
-            new SqlParameter("@visibilityTimeoutSeconds", SqlDbType.Int)    { Value = visibilityTimeoutSeconds },
-            new SqlParameter("@lockedBy",               SqlDbType.NVarChar, 256) { Value = lockedBy },
+            new("@batchSize", SqlDbType.Int) { Value = batchSize },
+            new("@processingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Processing },
+            new("@pendingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Pending },
+            new("@visibilityTimeoutSeconds", SqlDbType.Int) { Value = (int)visibilityTimeout.TotalSeconds },
+            new("@lockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy },
         };
-
-        if (_options.TenantFilter is not null)
+        if (hasTenant)
             sqlParams.Add(new SqlParameter("@tenantFilter", SqlDbType.NVarChar, 256) { Value = _options.TenantFilter });
-
-        if (skipIds is { Count: > 0 })
+        if (hasSkip)
             sqlParams.Add(new SqlParameter("@skipJson", SqlDbType.NVarChar, -1)
                 { Value = System.Text.Json.JsonSerializer.Serialize(skipIds) });
 
-        var messages = await _dbContext.OutboxMessages
-            .FromSqlRaw(sql, sqlParams.ToArray<object>())
+        var messages = await Retry(() => _dbContext.OutboxMessages
+            // Fresh parameter objects per attempt: a SqlParameter can belong to only one command.
+            .FromSqlRaw(sql, sqlParams.Select(p => ((ICloneable)p).Clone()).ToArray())
             .AsNoTracking()
-            .ToListAsync(ct);
+            .ToListAsync(ct), ct);
 
-        _logger.LogDebug(
-            "Locked {Count} outbox messages for processing by {LockedBy}",
-            messages.Count,
-            lockedBy);
-
+        _logger.LogDebug("Locked {Count} outbox messages for processing by {LockedBy}", messages.Count, lockedBy);
         return messages;
     }
 
-    public async Task<OutboxMessage?> TryLockByIdAsync(
+    public Task<OutboxMessage?> TryLockForDispatchAsync(Guid messageId, TimeSpan visibilityTimeout, string lockedBy, CancellationToken ct = default)
+        => TryLockAsync(messageId, visibilityTimeout, lockedBy, explicitDispatch: true, ct);
+
+    public Task<OutboxMessage?> TryLockByIdAsync(Guid messageId, TimeSpan visibilityTimeout, string lockedBy, CancellationToken ct = default)
+        => TryLockAsync(messageId, visibilityTimeout, lockedBy, explicitDispatch: false, ct);
+
+    private async Task<OutboxMessage?> TryLockAsync(
         Guid messageId,
         TimeSpan visibilityTimeout,
         string lockedBy,
-        CancellationToken ct = default)
+        bool explicitDispatch,
+        CancellationToken ct)
     {
-        var schema = _options.SchemaName;
-        var timeoutSeconds = (int)visibilityTimeout.TotalSeconds;
+        var sql = SqlServerOutboxSql.TryLockById(_options.SchemaName, _options.EnableOrderedProcessing, explicitDispatch);
 
-        // PK-seek UPDATE — no table scan. SQL Server blocks on an uncommitted INSERT
-        // for this ID (read-committed), so the signal racing ahead of the commit is safe:
-        // the UPDATE succeeds when the outer transaction commits, or returns 0 rows if
-        // it rolls back.
-        var sql = $"""
-            UPDATE [{schema}].[OutboxMessages]
-            SET [Status]      = @processingStatus,
-                [LockedUntil] = DATEADD(SECOND, @timeoutSeconds, SYSDATETIMEOFFSET()),
-                [LockedBy]    = @lockedBy
-            OUTPUT
-                INSERTED.[Id], INSERTED.[EventType], INSERTED.[Payload],
-                INSERTED.[CorrelationId], INSERTED.[TraceId], INSERTED.[Status],
-                INSERTED.[RetryCount], INSERTED.[CreatedAt], INSERTED.[ProcessedAt],
-                INSERTED.[LockedUntil], INSERTED.[LockedBy], INSERTED.[NextRetryAt],
-                INSERTED.[LastError], INSERTED.[Headers],
-                INSERTED.[TenantId], INSERTED.[UserId], INSERTED.[EntityId]
-            WHERE [Id]     = @id
-              AND [Status] = @pendingStatus
-              AND ([LockedUntil] IS NULL OR [LockedUntil] < SYSDATETIMEOFFSET())
-              AND ([NextRetryAt] IS NULL OR [NextRetryAt] <= SYSDATETIMEOFFSET())
-            """;
-
-        var results = await _dbContext.OutboxMessages
+        var results = await Retry(() => _dbContext.OutboxMessages
             .FromSqlRaw(sql,
-                new SqlParameter("@id",               SqlDbType.UniqueIdentifier) { Value = messageId },
-                new SqlParameter("@processingStatus", SqlDbType.Int)              { Value = (int)MessageStatus.Processing },
-                new SqlParameter("@pendingStatus",    SqlDbType.Int)              { Value = (int)MessageStatus.Pending },
-                new SqlParameter("@timeoutSeconds",   SqlDbType.Int)              { Value = timeoutSeconds },
-                new SqlParameter("@lockedBy",         SqlDbType.NVarChar, 256)   { Value = lockedBy })
+                new SqlParameter("@id", SqlDbType.UniqueIdentifier) { Value = messageId },
+                new SqlParameter("@processingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Processing },
+                new SqlParameter("@pendingStatus", SqlDbType.Int) { Value = (int)MessageStatus.Pending },
+                new SqlParameter("@visibilityTimeoutSeconds", SqlDbType.Int) { Value = (int)visibilityTimeout.TotalSeconds },
+                new SqlParameter("@lockedBy", SqlDbType.NVarChar, 256) { Value = lockedBy })
             .AsNoTracking()
-            .ToListAsync(ct);
+            .ToListAsync(ct), ct);
 
         return results.Count > 0 ? results[0] : null;
     }
 
+    // Every transition below is fenced on (LockedBy = token AND Status = Processing):
+    // a worker whose lease expired and was re-acquired by anyone (including this instance)
+    // can no longer change the row.
+
+    private static bool IsTransient(Exception ex) =>
+        ex is SqlException { Number: 1205 or 1222 } || ex.InnerException is SqlException { Number: 1205 or 1222 };
+
+    private static Task<T> Retry<T>(Func<Task<T>> op, CancellationToken ct) => TransientRetry.RunAsync(op, IsTransient, ct);
+
+    private IQueryable<OutboxMessage> Owned(Guid messageId, string lockedBy) =>
+        _dbContext.OutboxMessages.Where(m => m.Id == messageId
+                                          && m.LockedBy == lockedBy
+                                          && m.Status == MessageStatus.Processing);
+
     public async Task<bool> MarkAsProcessedAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
-    {
-        var affected = await _dbContext.OutboxMessages
-            .Where(m => m.Id == messageId && m.LockedBy == lockedBy)
+        => await Retry(() => Owned(messageId, lockedBy)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.Status, MessageStatus.Delivered)
                 .SetProperty(m => m.ProcessedAt, DateTimeOffset.UtcNow)
                 .SetProperty(m => m.LockedUntil, (DateTimeOffset?)null)
-                .SetProperty(m => m.LockedBy, (string?)null), ct);
-
-        return affected > 0;
-    }
+                .SetProperty(m => m.LockedBy, (string?)null), ct), ct) > 0;
 
     public async Task<bool> MarkAsFailedAsync(Guid messageId, string lockedBy, string error, CancellationToken ct = default)
-    {
-        var affected = await _dbContext.OutboxMessages
-            .Where(m => m.Id == messageId && m.LockedBy == lockedBy)
+        => await Retry(() => Owned(messageId, lockedBy)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.Status, MessageStatus.Failed)
                 .SetProperty(m => m.LastError, error)
                 .SetProperty(m => m.LockedUntil, (DateTimeOffset?)null)
-                .SetProperty(m => m.LockedBy, (string?)null), ct);
-
-        return affected > 0;
-    }
+                .SetProperty(m => m.LockedBy, (string?)null), ct), ct) > 0;
 
     public async Task<bool> IncrementRetryAsync(Guid messageId, string lockedBy, DateTimeOffset nextRetryAt, string? error = null, CancellationToken ct = default)
-    {
-        var affected = await _dbContext.OutboxMessages
-            .Where(m => m.Id == messageId && m.LockedBy == lockedBy)
+        => await Retry(() => Owned(messageId, lockedBy)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.Status, MessageStatus.Pending)
                 .SetProperty(m => m.RetryCount, m => m.RetryCount + 1)
                 .SetProperty(m => m.NextRetryAt, nextRetryAt)
                 .SetProperty(m => m.LastError, error)
                 .SetProperty(m => m.LockedUntil, (DateTimeOffset?)null)
-                .SetProperty(m => m.LockedBy, (string?)null), ct);
-
-        return affected > 0;
-    }
+                .SetProperty(m => m.LockedBy, (string?)null), ct), ct) > 0;
 
     public async Task<bool> MarkAsDeadLetteredAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
-    {
-        var affected = await _dbContext.OutboxMessages
-            .Where(m => m.Id == messageId && m.LockedBy == lockedBy)
+        => await Retry(() => Owned(messageId, lockedBy)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.Status, MessageStatus.DeadLettered)
+                .SetProperty(m => m.ProcessedAt, DateTimeOffset.UtcNow)
                 .SetProperty(m => m.LockedUntil, (DateTimeOffset?)null)
-                .SetProperty(m => m.LockedBy, (string?)null), ct);
-
-        return affected > 0;
-    }
+                .SetProperty(m => m.LockedBy, (string?)null), ct), ct) > 0;
 
     public async Task<bool> IsLockHeldAsync(Guid messageId, string lockedBy, CancellationToken ct = default)
     {
-        return await _dbContext.OutboxMessages
-            .AnyAsync(m => m.Id == messageId
-                        && m.LockedBy == lockedBy
-                        && m.Status == MessageStatus.Processing
-                        && m.LockedUntil != null
-                        && m.LockedUntil > DateTimeOffset.UtcNow, ct);
+        var now = DateTimeOffset.UtcNow;
+        return await Owned(messageId, lockedBy).AnyAsync(m => m.LockedUntil != null && m.LockedUntil > now, ct);
     }
 
     public async Task ReleaseExpiredLocksAsync(CancellationToken ct = default)
     {
-        // Do NOT increment RetryCount here. An expired lock means the processor
-        // crashed or was killed — it is an infrastructure failure, not a delivery
-        // failure. Counting it against the message's retry budget would dead-letter
-        // messages prematurely under transient processor outages.
-        var released = await _dbContext.OutboxMessages
+        // Do NOT increment RetryCount: an expired lease is an infrastructure failure
+        // (crash, deploy, long GC), not a delivery failure.
+        var now = DateTimeOffset.UtcNow;
+        var released = await Retry(() => _dbContext.OutboxMessages
             .Where(m => m.Status == MessageStatus.Processing
                      && m.LockedUntil != null
-                     && m.LockedUntil < DateTimeOffset.UtcNow)
+                     && m.LockedUntil < now)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.Status, MessageStatus.Pending)
                 .SetProperty(m => m.LockedUntil, (DateTimeOffset?)null)
-                .SetProperty(m => m.LockedBy, (string?)null), ct);
+                .SetProperty(m => m.LockedBy, (string?)null), ct), ct);
 
         if (released > 0)
             _logger.LogWarning("Released {Count} expired message locks", released);
@@ -283,5 +181,77 @@ internal sealed class EfCoreOutboxStore : IOutboxStore
             _logger.LogInformation("Purged {Count} processed/dead-lettered outbox messages older than {OlderThan}", deleted, olderThan);
 
         return deleted;
+    }
+
+    // ── IOutboxAdminStore ────────────────────────────────────────────────────
+
+    public async Task<OutboxStatistics> GetStatisticsAsync(CancellationToken ct = default)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var counts = await _dbContext.OutboxMessages.AsNoTracking()
+            .Where(m => m.Status != MessageStatus.Delivered)
+            .GroupBy(m => m.Status)
+            .Select(g => new { Status = g.Key, Count = g.LongCount() })
+            .ToListAsync(ct);
+
+        var oldest = await _dbContext.OutboxMessages.AsNoTracking()
+            .Where(m => m.Status == MessageStatus.Pending || m.Status == MessageStatus.Processing)
+            .MinAsync(m => (DateTimeOffset?)m.CreatedAt, ct);
+
+        var scheduled = await _dbContext.OutboxMessages.AsNoTracking()
+            .LongCountAsync(m => m.Status == MessageStatus.Pending && m.NextRetryAt != null && m.NextRetryAt > now, ct);
+
+        long Count(MessageStatus s) => counts.FirstOrDefault(c => c.Status == s)?.Count ?? 0;
+        return new OutboxStatistics(
+            Count(MessageStatus.Pending), Count(MessageStatus.Processing),
+            Count(MessageStatus.Failed), Count(MessageStatus.DeadLettered),
+            scheduled, oldest);
+    }
+
+    public Task<OutboxMessage?> GetMessageAsync(Guid messageId, CancellationToken ct = default)
+        => _dbContext.OutboxMessages.AsNoTracking().FirstOrDefaultAsync(m => m.Id == messageId, ct);
+
+    public async Task<IReadOnlyList<OutboxMessage>> GetMessagesAsync(
+        MessageStatus status, int limit = 50, DateTimeOffset? createdBefore = null, CancellationToken ct = default)
+    {
+        var q = _dbContext.OutboxMessages.AsNoTracking().Where(m => m.Status == status);
+        if (createdBefore is { } before) q = q.Where(m => m.CreatedAt < before);
+        return await q.OrderByDescending(m => m.CreatedAt).ThenByDescending(m => m.Id)
+            .Take(Math.Clamp(limit, 1, 1000)).ToListAsync(ct);
+    }
+
+    public async Task<int> RequeueAsync(IReadOnlyCollection<Guid> messageIds, CancellationToken ct = default)
+    {
+        if (messageIds.Count == 0) return 0;
+        var ids = messageIds.Distinct().ToList();
+
+        await using var tx = await _dbContext.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+
+        var requeueable = _dbContext.OutboxMessages
+            .Where(m => ids.Contains(m.Id)
+                     && (m.Status == MessageStatus.DeadLettered || m.Status == MessageStatus.Failed));
+
+        // Fresh per-subscription budgets; keep successes so they are never re-delivered.
+        await _dbContext.DeliveryAttempts
+            .Where(d => requeueable.Any(m => m.Id == d.OutboxMessageId) && d.Status != DeliveryStatus.Success)
+            .ExecuteDeleteAsync(ct);
+
+        var updated = await requeueable.ExecuteUpdateAsync(s => s
+            .SetProperty(m => m.Status, MessageStatus.Pending)
+            .SetProperty(m => m.RetryCount, 0)
+            .SetProperty(m => m.NextRetryAt, (DateTimeOffset?)null)
+            .SetProperty(m => m.LastError, (string?)null)
+            .SetProperty(m => m.ProcessedAt, (DateTimeOffset?)null)
+            .SetProperty(m => m.LockedUntil, (DateTimeOffset?)null)
+            .SetProperty(m => m.LockedBy, (string?)null), ct);
+
+        await tx.CommitAsync(ct);
+
+        if (updated > 0)
+        {
+            OutboxMetrics.MessagesRequeued.Add(updated);
+            _logger.LogInformation("Requeued {Count} outbox message(s)", updated);
+        }
+        return updated;
     }
 }

@@ -1,0 +1,25 @@
+@model IReadOnlyList<ActivityEntry>
+@if (Model.Count == 0) { <p class="text-muted">Nothing yet. Place an order.</p> }
+else
+{
+<table class="table table-sm align-middle">
+    <thead><tr><th>When</th><th>Source</th><th>Event</th><th>Message</th><th>Entity</th><th>Tenant</th><th>Attempt</th><th>Result</th><th>ms</th></tr></thead>
+    @foreach (var a in Model)
+    {
+        <tr>
+            <td class="text-nowrap">@Ui.Ago(a.At)</td>
+            <td class="mono">@(a.Kind == ActivityKind.WebhookReceived ? "⇢ webhook" : a.Source)</td>
+            <td class="mono">@a.EventType</td>
+            <td class="mono"><a asp-controller="Outbox" asp-action="Details" asp-route-id="@a.MessageId">@Ui.Short(a.MessageId)</a></td>
+            <td class="mono">@a.EntityId</td>
+            <td>@a.TenantId</td>
+            <td>@(a.Attempt == 0 ? "" : a.Attempt.ToString())</td>
+            <td>
+                @if (a.Success) { <span class="badge text-bg-success">ok</span> } else { <span class="badge text-bg-danger">failed</span> }
+                <span class="small text-muted payload d-inline-block align-middle">@a.Detail</span>
+            </td>
+            <td>@a.DurationMs</td>
+        </tr>
+    }
+</table>
+}

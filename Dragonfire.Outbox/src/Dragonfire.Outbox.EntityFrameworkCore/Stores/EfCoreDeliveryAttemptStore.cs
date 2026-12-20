@@ -65,7 +65,8 @@ internal sealed class EfCoreDeliveryAttemptStore : IDeliveryAttemptStore
         var sql = $"""
             SELECT d.[WebhookSubscriptionId],
                    COUNT(*)                                                       AS AttemptCount,
-                   MAX(CASE WHEN d.[Status] = @successStatus THEN 1 ELSE 0 END)  AS HasSuccess
+                   MAX(CASE WHEN d.[Status] = @successStatus THEN 1 ELSE 0 END)  AS HasSuccess,
+                   MAX(CASE WHEN d.[Status] = @permanentStatus THEN 1 ELSE 0 END) AS HasPermanentFailure
             FROM [{_dbContext.Model.GetDefaultSchema() ?? "outbox"}].[DeliveryAttempts] d
             INNER JOIN OPENJSON(@ids) WITH ([value] UNIQUEIDENTIFIER '$') AS j
                     ON d.[WebhookSubscriptionId] = j.[value]
@@ -87,6 +88,7 @@ internal sealed class EfCoreDeliveryAttemptStore : IDeliveryAttemptStore
             cmd.CommandText = sql;
             cmd.Parameters.Add(new SqlParameter("@messageId",    System.Data.SqlDbType.UniqueIdentifier) { Value = messageId });
             cmd.Parameters.Add(new SqlParameter("@successStatus", System.Data.SqlDbType.Int)             { Value = (int)DeliveryStatus.Success });
+            cmd.Parameters.Add(new SqlParameter("@permanentStatus", System.Data.SqlDbType.Int)           { Value = (int)DeliveryStatus.DeadLettered });
             cmd.Parameters.Add(new SqlParameter("@ids",           System.Data.SqlDbType.NVarChar, -1)    { Value = idsJson });
 
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -95,7 +97,7 @@ internal sealed class EfCoreDeliveryAttemptStore : IDeliveryAttemptStore
                 var subId      = reader.GetGuid(0);
                 var count      = reader.GetInt32(1);
                 var hasSuccess = reader.GetInt32(2) == 1;
-                result[subId]  = new SubscriptionDeliveryState(count, hasSuccess);
+                result[subId]  = new SubscriptionDeliveryState(count, hasSuccess, reader.GetInt32(3) == 1);
             }
         }
         finally

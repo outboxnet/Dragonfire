@@ -7,6 +7,18 @@ using Dragonfire.Outbox.Options;
 
 namespace Dragonfire.Outbox.Processor;
 
+/// <summary>
+/// Hosts two loops per instance:
+/// <list type="bullet">
+///   <item><b>Hot path</b>: drains in-process signals and locks each new message by primary key
+///   (sub-millisecond pickup for messages published on this instance).</item>
+///   <item><b>Cold path</b>: scans for everything else (other instances' messages, scheduled
+///   retries, expired leases, dropped signals). When a scan returns a full batch it runs again
+///   immediately (drain mode); otherwise it waits <see cref="ProcessorOptions.ColdPollingInterval"/>.</item>
+/// </list>
+/// Shutdown is graceful: both loops stop taking work at once, in-flight deliveries get
+/// <see cref="ProcessorOptions.ShutdownGracePeriod"/> to finish.
+/// </summary>
 public sealed class OutboxProcessorService : BackgroundService
 {
     private const int FanoutWarningThreshold = 500;
@@ -17,11 +29,11 @@ public sealed class OutboxProcessorService : BackgroundService
     private readonly OutboxOptions _outboxOptions;
     private readonly ILogger<OutboxProcessorService> _logger;
 
-    // IDs currently being processed by the hot path. The cold path skips these so that
-    // fresh same-instance messages are handled exclusively by the hot path and the cold path
-    // focuses on cross-instance messages, retries, and channel-overflow recovery.
-    // This is a same-process optimisation only — the DB lock gate remains the correctness
-    // guarantee for multi-instance scenarios.
+    // Cancelled only after the grace period: in-flight work runs on this token.
+    private readonly CancellationTokenSource _hardStop = new();
+
+    // IDs currently being processed by the hot path. The cold path skips these (same-process
+    // optimisation only; the DB lease is the correctness guarantee across instances).
     private readonly ConcurrentDictionary<Guid, byte> _hotInFlight = new();
 
     public OutboxProcessorService(
@@ -41,19 +53,16 @@ public sealed class OutboxProcessorService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _logger.LogInformation(
-            "Outbox processor started. Cold polling interval: {Interval}ms",
-            _processorOptions.ColdPollingInterval.TotalMilliseconds);
+            "Outbox processor started (instance {InstanceId}). Cold polling interval: {Interval}ms",
+            _outboxOptions.InstanceId, _processorOptions.ColdPollingInterval.TotalMilliseconds);
 
-        var fanout = _outboxOptions.BatchSize * _outboxOptions.MaxConcurrentDeliveries
-                     * _outboxOptions.MaxConcurrentSubscriptionDeliveries;
+        var fanout = _outboxOptions.MaxConcurrentDeliveries * _outboxOptions.MaxConcurrentSubscriptionDeliveries;
         if (fanout >= FanoutWarningThreshold)
         {
             _logger.LogWarning(
-                "Dragonfire.Outbox: BatchSize ({BatchSize}) × MaxConcurrentDeliveries ({MaxMsg}) × " +
-                "MaxConcurrentSubscriptionDeliveries ({MaxSub}) = {Fanout} max concurrent HTTP requests. " +
-                "Reduce these values if you observe connection-pool or thread-pool exhaustion.",
-                _outboxOptions.BatchSize, _outboxOptions.MaxConcurrentDeliveries,
-                _outboxOptions.MaxConcurrentSubscriptionDeliveries, fanout);
+                "Dragonfire.Outbox: MaxConcurrentDeliveries ({MaxMsg}) × MaxConcurrentSubscriptionDeliveries ({MaxSub}) = {Fanout} " +
+                "max concurrent HTTP requests per path. Reduce these values if you observe connection-pool or thread-pool exhaustion.",
+                _outboxOptions.MaxConcurrentDeliveries, _outboxOptions.MaxConcurrentSubscriptionDeliveries, fanout);
         }
 
         await Task.WhenAll(
@@ -61,61 +70,112 @@ public sealed class OutboxProcessorService : BackgroundService
             RunColdPathAsync(stoppingToken));
     }
 
-    // Hot path: drain the in-process channel as message IDs arrive.
-    // Parallel.ForEachAsync keeps up to MaxConcurrentDeliveries in-flight simultaneously.
-    // Each TryProcessByIdAsync does a PK-seek UPDATE — only one instance wins per message ID.
-    private async Task RunHotPathAsync(CancellationToken ct)
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        // Hosts may dispose a service before (or without) stopping it, e.g. WebApplicationFactory.
+        // Stopping after Dispose must be a harmless no-op, not an ObjectDisposedException.
+        // (BackgroundService.StopAsync itself would touch its disposed token source, so don't call it.)
+        if (Volatile.Read(ref _disposed) == 1)
+            return;
+
+        // Signal the loops to stop taking new work, then give in-flight work the grace period.
+        TryHardStop(_processorOptions.ShutdownGracePeriod);
+        try
+        {
+            await base.StopAsync(cancellationToken);
+        }
+        finally
+        {
+            TryHardStop(TimeSpan.Zero);
+        }
+    }
+
+    private int _disposed;
+
+    private void TryHardStop(TimeSpan after)
     {
         try
         {
-            await Parallel.ForEachAsync(
-                _signal.Reader.ReadAllAsync(ct),
-                new ParallelOptions
-                {
-                    MaxDegreeOfParallelism = _outboxOptions.MaxConcurrentDeliveries,
-                    CancellationToken = ct
-                },
-                async (messageId, token) =>
+            if (after == TimeSpan.Zero) _hardStop.Cancel();
+            else _hardStop.CancelAfter(after);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed concurrently: in-flight work was already cancelled by Dispose.
+        }
+    }
+
+    public override void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+        try { _hardStop.Cancel(); } catch (ObjectDisposedException) { }
+        _hardStop.Dispose();
+        base.Dispose();
+    }
+
+    private async Task RunHotPathAsync(CancellationToken stoppingToken)
+    {
+        // A tenant-sharded instance must only process its own tenant. The hot path locks by id
+        // without knowing the tenant, so sharded instances rely on the (filtered) cold path only.
+        if (_outboxOptions.TenantFilter is not null)
+        {
+            _logger.LogInformation(
+                "TenantFilter '{Tenant}' is set: in-process hot path disabled, messages are picked up by the filtered cold path.",
+                _outboxOptions.TenantFilter);
+            return;
+        }
+
+        using var throttle = new SemaphoreSlim(_outboxOptions.MaxConcurrentDeliveries);
+        var running = new List<Task>();
+
+        try
+        {
+            await foreach (var messageId in _signal.Reader.ReadAllAsync(stoppingToken))
+            {
+                await throttle.WaitAsync(stoppingToken);
+                running.RemoveAll(t => t.IsCompleted);
+                running.Add(Task.Run(async () =>
                 {
                     _hotInFlight.TryAdd(messageId, 0);
                     try
                     {
-                        await _processor.TryProcessByIdAsync(messageId, token);
+                        await _processor.TryProcessByIdAsync(messageId, _hardStop.Token);
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (OperationCanceledException) when (_hardStop.IsCancellationRequested)
+                    {
+                        // Shutdown grace period elapsed; the lease expires and another instance retries.
+                    }
+                    catch (Exception ex)
                     {
                         _logger.LogError(ex, "Hot-path processing failed for message {MessageId}", messageId);
                     }
                     finally
                     {
                         _hotInFlight.TryRemove(messageId, out _);
+                        throttle.Release();
                     }
-                });
+                }, CancellationToken.None));
+            }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            // Normal shutdown
+            // Normal shutdown: stop reading signals.
         }
+
+        await Task.WhenAll(running);
     }
 
-    // Cold path: fixed-interval scan for cross-instance messages, scheduled retries,
-    // and recovery from channel overflow (DropOldest). Skips IDs currently in-flight
-    // on the hot path to avoid racing for the same message within this instance.
-    private async Task RunColdPathAsync(CancellationToken ct)
+    private async Task RunColdPathAsync(CancellationToken stoppingToken)
     {
-        while (!ct.IsCancellationRequested)
+        while (!stoppingToken.IsCancellationRequested)
         {
+            var picked = 0;
             try
             {
-                // Snapshot the in-flight set at call time. ConcurrentDictionary.Keys is a
-                // point-in-time view; wrapping it in HashSet<Guid> gives IReadOnlySet<Guid>
-                // and an O(1) lookup if the pipeline ever needs Contains().
-                var skipIds = _hotInFlight.IsEmpty
-                    ? null
-                    : new HashSet<Guid>(_hotInFlight.Keys);
-                await _processor.ProcessBatchAsync(ct, skipIds);
+                var skipIds = _hotInFlight.IsEmpty ? null : new HashSet<Guid>(_hotInFlight.Keys);
+                picked = await _processor.ProcessBatchAsync(_hardStop.Token, skipIds);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (_hardStop.IsCancellationRequested)
             {
                 break;
             }
@@ -124,9 +184,13 @@ public sealed class OutboxProcessorService : BackgroundService
                 _logger.LogError(ex, "Cold-path outbox processing batch failed");
             }
 
+            // Drain mode: a full batch means there is probably more waiting.
+            if (picked >= _outboxOptions.BatchSize)
+                continue;
+
             try
             {
-                await Task.Delay(_processorOptions.ColdPollingInterval, ct);
+                await Task.Delay(_processorOptions.ColdPollingInterval, stoppingToken);
             }
             catch (OperationCanceledException)
             {

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Dragonfire.Inbox.Sqlite</RootNamespace>
+    <Description>SQLite storage for Dragonfire.Inbox — inbox messages, per-handler attempts, atomic multi-event receipt, ordered dispatch. For single-node, edge, desktop, dev and test deployments.</Description>
+    <PackageTags>inbox;webhook;sqlite;transactional-inbox</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Dragonfire.Inbox.Sqlite.Tests" />
+    <ProjectReference Include="..\Dragonfire.Inbox.Core\Dragonfire.Inbox.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Brings Microsoft.Data.Sqlite + the bundled native e_sqlite3 (>= 3.41, RETURNING support). Only ADO.NET is used. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
+  </ItemGroup>
+</Project>

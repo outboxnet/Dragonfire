@@ -19,6 +19,23 @@ public interface IInboxStore
         CancellationToken ct = default);
 
     /// <summary>
+    /// Inserts several messages received in one request. Each message is deduplicated on
+    /// <c>(ProviderKey, DedupKey)</c> individually; the returned list is in input order.
+    /// Implementations should insert every non-duplicate atomically (all or nothing). The
+    /// default implementation falls back to <see cref="InsertOrGetDuplicateAsync"/> per
+    /// message, which is atomic per message only.
+    /// </summary>
+    async Task<IReadOnlyList<(Guid Id, bool IsDuplicate)>> InsertBatchOrGetDuplicatesAsync(
+        IReadOnlyList<InboxMessage> messages,
+        CancellationToken ct = default)
+    {
+        var results = new List<(Guid, bool)>(messages.Count);
+        foreach (var m in messages)
+            results.Add(await InsertOrGetDuplicateAsync(m, ct));
+        return results;
+    }
+
+    /// <summary>
     /// Locks the next batch of eligible messages for dispatch.
     /// <paramref name="skipIds"/> excludes specific IDs — used by the cold path to avoid
     /// racing against the hot path for rows currently in flight on this instance.

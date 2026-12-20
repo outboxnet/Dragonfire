@@ -1,3 +1,5 @@
+using Dragonfire.Inbox.Models;
+
 namespace Dragonfire.Inbox.AzureFunctions;
 
 /// <summary>
@@ -7,7 +9,14 @@ namespace Dragonfire.Inbox.AzureFunctions;
 public sealed record InboxReceiveResult(
     InboxReceiveStatus Status,
     Guid MessageId = default,
-    string? InvalidReason = null);
+    string? InvalidReason = null)
+{
+    /// <summary>
+    /// Every stored (or matched duplicate) message, in event order. Contains more than one
+    /// entry when the provider split a multi-event webhook.
+    /// </summary>
+    public IReadOnlyList<InboxPublishResult> Messages { get; init; } = Array.Empty<InboxPublishResult>();
+}
 
 public enum InboxReceiveStatus
 {

@@ -6,7 +6,11 @@ namespace Dragonfire.Outbox.Interfaces;
 /// Per-subscription delivery summary for a single outbox message.
 /// Fetched in one batch query via <see cref="IDeliveryAttemptStore.GetDeliveryStatesAsync"/>.
 /// </summary>
-public sealed record SubscriptionDeliveryState(int AttemptCount, bool HasSuccess);
+/// <param name="AttemptCount">Number of recorded attempts.</param>
+/// <param name="HasSuccess">At least one attempt succeeded: never deliver again.</param>
+/// <param name="HasPermanentFailure">An attempt failed permanently (recorded as
+/// <see cref="DeliveryStatus.DeadLettered"/>): the subscription is closed for this message.</param>
+public sealed record SubscriptionDeliveryState(int AttemptCount, bool HasSuccess, bool HasPermanentFailure = false);
 
 public interface IDeliveryAttemptStore
 {

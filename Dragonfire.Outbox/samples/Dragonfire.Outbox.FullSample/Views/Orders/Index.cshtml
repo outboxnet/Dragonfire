@@ -1,0 +1,35 @@
+@model List<OrderRow>
+@{ ViewData["Title"] = "Orders"; }
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h3>Orders</h3>
+    <div class="d-flex gap-2">
+        <form method="post" asp-action="Bulk" class="d-flex gap-2 align-items-center">
+            <input type="number" name="count" value="100" min="1" max="500" class="form-control form-control-sm" style="width:90px" />
+            <div class="form-check"><input class="form-check-input" type="checkbox" name="dispatchNow" value="true" id="bd" /><label class="form-check-label small" for="bd">dispatch now</label></div>
+            <button class="btn btn-sm btn-outline-primary">Bulk create (one SaveChanges)</button>
+        </form>
+        <a class="btn btn-sm btn-primary" asp-action="Create">New order</a>
+    </div>
+</div>
+<div class="card p-3">
+<table class="table table-sm align-middle">
+    <thead><tr><th>Placed</th><th>Order</th><th>Customer</th><th class="text-end">Total</th><th>Status (write model)</th><th>Read model (handler)</th><th></th></tr></thead>
+    @foreach (var r in Model)
+    {
+        <tr>
+            <td>@Ui.Ago(r.Order.PlacedAt)</td>
+            <td class="mono"><a asp-action="Details" asp-route-id="@r.Order.Id">@Ui.Short(r.Order.Id)</a></td>
+            <td>@r.Order.Customer</td>
+            <td class="text-end">@r.Order.Total.ToString("N2")</td>
+            <td>@r.Order.Status</td>
+            <td>
+                @if (r.Summary is null) { <span class="text-muted">not projected yet</span> }
+                else if (r.Summary.Status == r.Order.Status) { <span class="badge text-bg-success">@r.Summary.Status</span> }
+                else { <span class="badge text-bg-warning" title="eventually consistent">@r.Summary.Status</span> }
+            </td>
+            <td><a class="btn btn-sm btn-link" asp-action="Details" asp-route-id="@r.Order.Id">details</a></td>
+        </tr>
+    }
+</table>
+@if (Model.Count == 0) { <p class="text-muted">No orders yet.</p> }
+</div>

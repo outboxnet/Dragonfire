@@ -32,7 +32,8 @@ public class WebhookSubscriptionConfiguration : IEntityTypeConfiguration<Webhook
 
         builder.Property(s => s.CustomHeaders).HasConversion(
             v => v == null ? null : JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
-            v => v == null ? null : JsonSerializer.Deserialize<Dictionary<string, string>>(v, (JsonSerializerOptions?)null));
+            v => v == null ? null : JsonSerializer.Deserialize<Dictionary<string, string>>(v, (JsonSerializerOptions?)null),
+            DictionaryComparer.Instance);
 
         builder.HasIndex(s => new { s.EventType, s.IsActive })
             .HasDatabaseName("IX_WebhookSubscriptions_EventType_Active");

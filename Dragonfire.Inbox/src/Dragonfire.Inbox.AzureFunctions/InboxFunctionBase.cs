@@ -74,6 +74,12 @@ public abstract class InboxFunctionBase
 
         return result.Status switch
         {
+            InboxReceiveStatus.Accepted when result.Messages.Count > 1 =>
+                await JsonResponse(req, HttpStatusCode.Accepted, BatchBody(result)),
+
+            InboxReceiveStatus.Duplicate when result.Messages.Count > 1 =>
+                await JsonResponse(req, HttpStatusCode.OK, BatchBody(result)),
+
             InboxReceiveStatus.Accepted =>
                 await JsonResponse(req, HttpStatusCode.Accepted,
                     new { messageId = result.MessageId }),
@@ -100,6 +106,13 @@ public abstract class InboxFunctionBase
     /// </summary>
     protected Task DispatchAsync(CancellationToken ct) =>
         _handler.DispatchAsync(ct);
+
+    private static object BatchBody(InboxReceiveResult result) => new
+    {
+        messageIds = result.Messages.Select(m => m.MessageId).ToArray(),
+        accepted = result.Messages.Count(m => !m.IsDuplicate),
+        duplicates = result.Messages.Count(m => m.IsDuplicate)
+    };
 
     private static async Task<HttpResponseData> JsonResponse(
         HttpRequestData req, HttpStatusCode status, object body)

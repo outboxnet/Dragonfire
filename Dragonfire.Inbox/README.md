@@ -46,10 +46,12 @@ Persisting the message in the same database that your handlers write to gives yo
 - **Transactional receipt** — webhook is persisted in the same DB as your domain data before you return 202
 - **Built-in deduplication** — duplicate events (by provider event ID or content SHA-256) return 200 OK without a second insert
 - **Per-handler attempt tracking** — each handler's success is recorded independently; retries skip handlers that already succeeded
+- **Composable handlers** — class, typed (`IInboxHandler<T>`) and lambda handlers; several per event, sequential or parallel, each with its own name, retries, timeout, bulkhead and filter; global and per-handler middleware; permanent vs transient failures (see [Handlers](#handlers))
+- **Multi-event webhooks** — one request split into N messages, stored atomically and deduplicated per event
 - **At-least-once dispatch** — failed handlers are retried with exponential backoff; exhausted handlers are dead-lettered
 - **Hot + cold dispatch paths** — same-instance messages drain a `Channel<Guid>` for sub-millisecond latency; cross-instance messages are caught by the cold-path batch scan
 - **Multi-instance safe** — DB-level `UPDATE WHERE Status=Pending` is the lock gate; exactly one instance wins per message
-- **Ordered processing** — messages with the same `(TenantId, ProviderKey, EntityId)` are dispatched in arrival order
+- **Ordered processing** — messages with the same `(TenantId, ProviderKey, EntityId)` are dispatched strictly in arrival order (a later event never overtakes an earlier one waiting for a retry; hot and cold paths)
 - **Tunable bookkeeping** — opt-in batched flushes and selectable attempt-recording modes for high-throughput workloads (see [Performance](#performance))
 - **Deadlock-tolerant** — `EnableRetryOnFailure` on by default; SQL Server 1205 victims are retried transparently
 - **Provider model** — validate and parse each provider's signature scheme once, independently of handler logic
@@ -259,20 +261,119 @@ Or split validation and parsing into separate injectable classes:
 .AddProvider<AcmeSignatureValidator, AcmePayloadMapper>("acme")
 ```
 
-## Handler Registration
+## Handlers
+
+Every handler — class, typed or lambda — is tracked independently in `InboxHandlerAttempts` under a stable **name**: a handler that succeeded for a message never runs again for it, each handler has its own retry budget, and the message is marked processed only when every applicable handler has succeeded (or dead-lettered once all have settled and at least one failed permanently / exhausted its retries).
+
+### Simple handlers
 
 ```csharp
-.AddHandler<MyHandler>()                           // matches all providers and events
-.AddHandler<MyHandler>(h => h.ForProvider("stripe"))           // stripe only, all events
-.AddHandler<MyHandler>(h => h.ForEvent("invoice.paid"))        // all providers, this event
-.AddHandler<MyHandler>(h => h
-    .ForProvider("stripe")
-    .ForEvent("invoice.paid")
-    .WithMaxRetries(10)                            // default 5
-    .WithName("MyApp.Billing.OrderPaidHandler"))   // stable identity for attempt records
+.AddHandler<AuditHandler>()                                    // IInboxHandler, every event
+.Handle("stripe", "invoice.paid", async (msg, ct) =>           // lambda; give it a stable name
+    await notify(msg.Payload, ct), h => h.WithName("notify.invoice-paid"))
 ```
 
-Multiple handlers can target the same `(provider, event)` pair. They run sequentially in registration order. A failing handler stops the chain — remaining handlers run on the next retry.
+### Typed handlers
+
+```csharp
+[InboxEvent("stripe", "invoice.paid")]                         // routing (repeatable, supports "invoice.*")
+[InboxHandler(Name = "billing.invoice-paid", MaxRetries = 8, TimeoutSeconds = 30)]
+public sealed class InvoicePaidHandler : IInboxHandler<StripeEvent<Invoice>>
+{
+    public Task HandleAsync(StripeEvent<Invoice> evt, InboxHandlerContext ctx, CancellationToken ct) { /* ... */ }
+}
+
+.AddTypedHandler<InvoicePaidHandler>()                          // or .AddHandlersFromAssembly(typeof(Program).Assembly)
+.Handle<StripeEvent<Invoice>>("stripe", "invoice.paid", (evt, ctx, ct) => ..., h => h.WithName("crm.paid"))
+```
+
+The payload is deserialized with `IInboxPayloadDeserializer` (System.Text.Json, web defaults; tweak via `InboxHandlerOptions.JsonSerializerOptions` or replace the service). `TPayload` may also be `InboxMessage`, `string` or `JsonElement`. An unreadable payload is a **permanent** failure.
+
+### Multiple handlers per event, execution and per-handler options
+
+```csharp
+.ConfigureHandlers(o =>
+{
+    o.ExecutionMode = InboxHandlerExecutionMode.Parallel;      // or Sequential (default, registration order)
+    o.MaxDegreeOfParallelism = 4;
+    o.ContinueOnFailure = false;                               // Sequential: stop the chain on a retryable failure
+    o.DefaultMaxRetries = 5;
+    o.DefaultTimeout = TimeSpan.FromMinutes(1);
+    o.IsPermanentFailure = ex => ex is ValidationException;    // extra permanent classification
+})
+.AddHandler<ReserveStock>(h => h
+    .ForProvider("acme").ForEvents("order.created", "order.paid")  // or .On("github", "push")
+    .WithName("fulfilment.reserve-stock")                     // identity for attempt tracking — keep stable
+    .WithMaxRetries(10)
+    .WithTimeout(TimeSpan.FromSeconds(30))                    // cancels the token; attempt fails (retryable)
+    .WithMaxConcurrency(4)                                    // bulkhead per instance
+    .ForTenant("t-1").WhenHeader("X-Region", "eu")            // filters (filtered-out = not applicable, no attempt row)
+    .Where(m => m.EntityId is not null)
+    .WithOrder(10))
+```
+
+Each attempt runs in **its own DI scope** (`InboxHandlerOptions.ScopePerHandler = true`, the default; set `false` for the old shared per-message scope in sequential mode). Two registrations with the same name for overlapping events fail at startup.
+
+### Failure semantics
+
+| Outcome | Effect |
+|---|---|
+| success | recorded; never re-run for this message |
+| any exception (incl. `OperationCanceledException` from e.g. `HttpClient`, timeouts) | retryable: the message is retried with backoff, only unfinished handlers run |
+| `throw new InboxPermanentFailureException(...)`, `IsPermanentFailure(ex)`, unreadable typed payload, `MaxRetries` reached | handler dead-lettered immediately; other handlers continue; message dead-lettered once all have settled |
+| host shutdown | no attempt recorded; lock expires and the message is redelivered |
+
+The message-level `ConfigureRetry(...).MaxRetries` still caps the total number of dispatch rounds — keep it ≥ the largest handler `MaxRetries`.
+
+### Middleware
+
+```csharp
+public sealed class TenantMiddleware : IInboxHandlerMiddleware
+{
+    public async Task InvokeAsync(InboxHandlerContext ctx, InboxHandlerDelegate next)
+    {
+        ctx.Items["tenant"] = ctx.Message.TenantId;               // ctx.Services = the handler's scope
+        await next(ctx);                                          // not calling next = short-circuit (success)
+    }
+}
+
+.UseMiddleware<LoggingMiddleware>()                            // global, outermost first
+.UseMiddleware<TenantMiddleware>()
+.Use(async (ctx, next) => { using var tx = ...; await next(ctx); await tx.CommitAsync(); })
+.AddHandler<X>(h => h.UseMiddleware<ValidationMiddleware>())   // per-handler, inside the global ones
+```
+
+Order: global (registration order) → per-handler (registration order) → handler. Middleware is resolved from — and shares — the handler's DI scope, so a transaction or unit of work opened in middleware is the one the handler sees. `ctx.GetPayload<T>()` / `ctx.SetPayload(...)` let validation/enrichment middleware inspect or replace the typed payload.
+
+### Multi-event webhooks
+
+A provider (or `IWebhookPayloadMapper`) can split one request into several events:
+
+```csharp
+return WebhookParseResult.Batch(events.Select(e => WebhookParseResult.Valid(
+    e.Type, e.Json, WebhookPayloadHashing.ComputeSha256Hex(e.Json), providerEventId: e.Id, entityId: e.OrderId)));
+```
+
+The events are stored **atomically** as separate inbox messages, **deduplicated individually** (a redelivered or overlapping batch only stores the new events; duplicates inside one request collapse), kept in the order sent for the same entity, and dispatched one by one. The endpoint answers `202 {messageIds, accepted, duplicates}` (or `200` when everything was a duplicate); `InboxOptions.MaxEventsPerRequest` (default 1000) bounds the split. The generic HMAC provider does this declaratively (`EventsJsonProperty = "events"` or `"$"`, `EventIdJsonProperty = "id"`). To let a handler receive the **whole batch**, add an envelope event carrying the raw body (generic provider: `BatchEnvelopeEventType = "acme.batch"`).
+
+### Configuration
+
+```csharp
+builder.Services.AddInboxNet(builder.Configuration.GetSection("Inbox"))   // binds + ValidateOnStart
+```
+
+```json
+"Inbox": {
+  "BatchSize": 50, "CapturedHeaders": [ "X-Tenant-Id" ],
+  "Handlers": { "ExecutionMode": "Parallel", "DefaultTimeout": "00:01:00",
+                "Handlers": { "analytics.revenue": { "MaxRetries": 3, "Enabled": true, "Timeout": "00:00:10", "MaxConcurrency": 2 } } },
+  "Retry": { "MaxRetries": 10 }, "Processor": { "ColdPollingInterval": "00:00:01" }, "Purge": { "RetainProcessed": "7.00:00:00" }
+}
+```
+
+Per-handler overrides (`Handlers:Handlers:{name}`) tune or disable a handler without a redeploy (a disabled handler is treated as not applicable). All options are validated at startup (schema name must be a plain identifier, positive sizes/timeouts, unique handler names).
+
+For tests and demos, `.UseInMemoryStorage()` replaces SQL Server with a process-local store that has the same semantics.
 
 ## Architecture
 
@@ -364,12 +465,45 @@ All instances share the same SQL Server database. The lock acquisition uses:
 
 ```sql
 UPDATE InboxMessages
-SET Status = 'Processing', LockedBy = @instanceId, LockedUntil = @now + @timeout
+SET Status = 'Processing', LockedBy = @lockToken, LockedUntil = @now + @timeout
 OUTPUT INSERTED.*
 WHERE Id = @id AND Status = 'Pending' AND LockedUntil < @now
 ```
 
-Only one instance can win the atomic update. Every write-back (`MarkAsProcessed`, `IncrementRetry`, `MarkAsDeadLettered`) includes `WHERE LockedBy = @lockedBy` — if another instance has reclaimed the lock, the update affects 0 rows and is silently ignored.
+Only one instance can win the atomic update. Every write-back (`MarkAsProcessed`, `IncrementRetry`, `MarkAsDeadLettered`, and their bulk variants) includes `WHERE LockedBy = @lockToken AND Status = 'Processing'` — if the lock has moved on, the update affects 0 rows and is silently ignored.
+
+**Per-lease fencing tokens.** `@lockToken` is not the bare `InstanceId`: the dispatcher creates a fresh token per lock acquisition (`InboxLockToken.Create(InstanceId)` → `{InstanceId}#{32 hex}`, ≤ 256 chars) for every batch lock and every by-id lock, and passes it to every transition of that dispatch. If a lease expires while a worker is still running and the *same* instance re-locks the row (hot path or next batch), the stale worker's token no longer matches, so it cannot overwrite the new owner's state. All three stores (SQL Server, SQLite, in-memory) apply the same fence. Custom callers of `IInboxStore` should do the same.
+
+### Admin API and redrive
+
+Every storage provider registers `IInboxAdminStore`:
+
+```csharp
+var admin = sp.GetRequiredService<IInboxAdminStore>();
+
+InboxStatistics stats = await admin.GetStatisticsAsync();       // counts by status, Backlog, OldestPendingAge, DeadLettered
+var dead  = await admin.GetMessagesAsync(InboxMessageStatus.DeadLettered, limit: 50);   // newest first
+var next  = await admin.GetMessagesAsync(InboxMessageStatus.DeadLettered, 50, receivedBefore: dead[^1].ReceivedAt);
+var msg   = await admin.GetMessageAsync(id);
+var tries = await admin.GetAttemptsAsync(id);                   // per-handler attempt history
+int n     = await admin.RequeueAsync(new[] { id1, id2 });       // redrive
+```
+
+`RequeueAsync` moves `DeadLettered`/`Failed` messages back to `Pending` (retry count, schedule and lock cleared) and deletes their **non-successful** handler attempts, so every failed handler gets a fresh retry budget, while **successful attempts are kept** — handlers that already succeeded are never re-run. Other ids are ignored; each call is atomic.
+
+Health check (in `Dragonfire.Inbox.AspNetCore`):
+
+```csharp
+builder.Services.AddHealthChecks().AddInbox(o =>
+{
+    o.DegradedBacklogAge  = TimeSpan.FromMinutes(5);   // oldest Pending/Processing message
+    o.UnhealthyBacklogAge = TimeSpan.FromMinutes(30);
+    o.DegradedDeadLetterCount = 1;
+});
+app.MapHealthChecks("/health");
+```
+
+The sample app exposes it as `GET /inbox/stats`, `GET /inbox/messages?status=…`, `GET /inbox/dead-letters`, `GET /inbox/messages/{id}`, `POST /inbox/messages/{id}/requeue` and `POST /inbox/requeue` (JSON array of ids).
 
 ## Configuration Reference
 
@@ -386,11 +520,11 @@ services.AddInboxNet(options =>
 
     // How long a message stays locked before being eligible for re-processing.
     // Must exceed worst-case total handler execution time for one message.
-    // Default: 5 minutes
-    options.DefaultVisibilityTimeout = TimeSpan.FromMinutes(5);
+    // Default: 10 minutes
+    options.DefaultVisibilityTimeout = TimeSpan.FromMinutes(10);
 
-    // Unique identity for this instance (used in LockedBy column).
-    // Default: "{MachineName}-{Guid}" — auto-generated, leave as default in most cases.
+    // Unique identity for this instance (prefix of the per-lease LockedBy token).
+    // Default: KUBERNETES_POD_NAME, else WEBSITE_INSTANCE_ID, else "{MachineName}-{ProcessId}".
     options.InstanceId = "my-instance-1";
 
     // Max messages dispatched concurrently within a batch. Default: 10
@@ -485,7 +619,7 @@ services.AddInboxNet(options =>
 
 ```csharp
 builder.Services.AddOpenTelemetry()
-    .WithTracing(t => t.AddSource("Dragonfire.Inbox"));
+    .WithTracing(t => t.AddSource("Dragonfire.Inbox.Inbox"));
 ```
 
 | Span | Tags |
@@ -498,7 +632,7 @@ builder.Services.AddOpenTelemetry()
 
 ```csharp
 builder.Services.AddOpenTelemetry()
-    .WithMetrics(m => m.AddMeter("Dragonfire.Inbox"));
+    .WithMetrics(m => m.AddMeter("Dragonfire.Inbox.Inbox"));
 ```
 
 | Metric | Type | Tags |
@@ -508,10 +642,10 @@ builder.Services.AddOpenTelemetry()
 | `inbox.messages.processed` | Counter | `provider`, `event_type` |
 | `inbox.messages.failed` | Counter | `provider`, `event_type` |
 | `inbox.messages.dead_lettered` | Counter | `provider`, `event_type` |
-| `inbox.handlers.attempts` | Counter | `handler`, `provider`, `event_type` |
-| `inbox.handlers.successes` | Counter | `handler`, `provider`, `event_type` |
-| `inbox.handlers.failures` | Counter | `handler`, `provider`, `event_type` |
-| `inbox.handlers.duration_ms` | Histogram | `handler` |
+| `inbox.handler.attempts` | Counter | `handler`, `provider`, `event_type` |
+| `inbox.handler.successes` | Counter | `handler`, `provider`, `event_type` |
+| `inbox.handler.failures` | Counter | `handler`, `provider`, `event_type` |
+| `inbox.handler.duration_ms` | Histogram | `handler` |
 | `inbox.batches.processed` | Counter | — |
 | `inbox.batch.size` | Histogram | — |
 | `inbox.processing.duration_ms` | Histogram | — |

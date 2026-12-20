@@ -3,7 +3,9 @@ using System.Security.Cryptography;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Dragonfire.Outbox.Handlers;
 using Dragonfire.Outbox.Interfaces;
+using Dragonfire.Outbox.Internal;
 using Dragonfire.Outbox.Models;
 using Dragonfire.Outbox.Observability;
 using Dragonfire.Outbox.Options;
@@ -16,6 +18,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
     private readonly IRetryPolicy _retryPolicy;
     private readonly OutboxOptions _options;
     private readonly ILogger<OutboxProcessingPipeline> _logger;
+    private readonly IOutboxInProcessDispatcher? _handlers;
 
     // ReleaseExpiredLocksAsync is an UPDATE across the entire table; throttle it so that
     // zero-delay hot-path polling (saturated queue) doesn't hammer it every cycle.
@@ -28,19 +31,22 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
         IServiceScopeFactory scopeFactory,
         IRetryPolicy retryPolicy,
         IOptions<OutboxOptions> options,
-        ILogger<OutboxProcessingPipeline> logger)
+        ILogger<OutboxProcessingPipeline> logger,
+        IOutboxInProcessDispatcher? handlers = null)
     {
         _scopeFactory = scopeFactory;
         _retryPolicy = retryPolicy;
         _options = options.Value;
         _logger = logger;
+        _handlers = handlers;
     }
 
     public async Task<int> ProcessBatchAsync(CancellationToken ct = default, IReadOnlySet<Guid>? skipIds = null)
     {
         using var activity = OutboxActivitySource.Source.StartActivity("outbox.process_batch");
         var batchStopwatch = Stopwatch.StartNew();
-        var lockedBy = _options.InstanceId;
+        // Fresh fencing token per lease acquisition (see LockToken).
+        var lockedBy = LockToken.Create(_options.InstanceId);
 
         try
         {
@@ -75,8 +81,11 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
 
             _logger.LogInformation("Processing batch of {Count} outbox messages", messages.Count);
 
-            if (_options.ProcessingMode == ProcessingMode.QueueMediated && messagePublisher is not null)
+            if (_options.ProcessingMode == ProcessingMode.QueueMediated)
             {
+                if (messagePublisher is null)
+                    throw new InvalidOperationException(
+                        "ProcessingMode is QueueMediated but no IMessagePublisher is registered (e.g. UseAzureStorageQueue).");
                 await ProcessQueueMediatedAsync(messages, lockedBy, outboxStore, messagePublisher, ct);
             }
             else
@@ -103,30 +112,40 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
         }
     }
 
-    public async Task<bool> TryProcessByIdAsync(Guid messageId, CancellationToken ct = default)
+    public Task<bool> TryProcessByIdAsync(Guid messageId, CancellationToken ct = default)
+        => TryProcessByIdAsync(messageId, explicitDispatch: false, ct);
+
+    /// <summary>
+    /// Locks and processes one message. <paramref name="explicitDispatch"/> lets the caller take a
+    /// message still inside its initial explicit-dispatch hold (never one waiting for a real retry).
+    /// </summary>
+    public async Task<bool> TryProcessByIdAsync(Guid messageId, bool explicitDispatch, CancellationToken ct = default)
     {
-        var lockedBy = _options.InstanceId;
+        // Fresh fencing token per lease acquisition (see LockToken).
+        var lockedBy = LockToken.Create(_options.InstanceId);
 
         using var scope = _scopeFactory.CreateScope();
         var sp = scope.ServiceProvider;
         var outboxStore = sp.GetRequiredService<IOutboxStore>();
 
-        var message = await outboxStore.TryLockByIdAsync(
+        var message = explicitDispatch
+            ? await outboxStore.TryLockForDispatchAsync(messageId, _options.DefaultVisibilityTimeout, lockedBy, ct)
+            : await outboxStore.TryLockByIdAsync(
             messageId, _options.DefaultVisibilityTimeout, lockedBy, ct);
 
         if (message is null)
             return false;
 
-        IReadOnlyList<WebhookSubscription> subscriptions;
         if (_options.ProcessingMode == ProcessingMode.QueueMediated)
         {
-            var messagePublisher = sp.GetService<IMessagePublisher>();
-            if (messagePublisher is not null)
-                await ProcessQueueMediatedAsync([message], lockedBy, outboxStore, messagePublisher, ct);
+            var messagePublisher = sp.GetService<IMessagePublisher>()
+                ?? throw new InvalidOperationException(
+                    "ProcessingMode is QueueMediated but no IMessagePublisher is registered (e.g. UseAzureStorageQueue).");
+            await ProcessQueueMediatedAsync([message], lockedBy, outboxStore, messagePublisher, ct);
             return true;
         }
 
-        subscriptions = await sp.GetRequiredService<ISubscriptionReader>().GetForMessageAsync(message, ct);
+        var subscriptions = WithHandlers(message, await sp.GetRequiredService<ISubscriptionReader>().GetForMessageAsync(message, ct));
 
         await ProcessSingleMessageAsync(
             message,
@@ -134,7 +153,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
             subscriptions,
             outboxStore,
             sp.GetRequiredService<IDeliveryAttemptStore>(),
-            sp.GetRequiredService<IWebhookDeliverer>(),
+            sp.GetService<IWebhookDeliverer>(),
             ct);
 
         return true;
@@ -142,7 +161,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
 
     // ── Subscription cache ────────────────────────────────────────────────────
 
-    private static async Task<Dictionary<(string EventType, string? TenantId), IReadOnlyList<WebhookSubscription>>>
+    private async Task<Dictionary<(string EventType, string? TenantId), IReadOnlyList<WebhookSubscription>>>
         BuildSubscriptionCacheAsync(
             IReadOnlyList<OutboxMessage> messages,
             ISubscriptionReader reader,
@@ -154,7 +173,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
         {
             var key = (message.EventType, message.TenantId);
             if (!cache.ContainsKey(key))
-                cache[key] = await reader.GetForMessageAsync(message, ct);
+                cache[key] = WithHandlers(message, await reader.GetForMessageAsync(message, ct));
         }
 
         return cache;
@@ -190,7 +209,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
                     subscriptions,
                     msp.GetRequiredService<IOutboxStore>(),
                     msp.GetRequiredService<IDeliveryAttemptStore>(),
-                    msp.GetRequiredService<IWebhookDeliverer>(),
+                    msp.GetService<IWebhookDeliverer>(),
                     token);
             });
     }
@@ -238,7 +257,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
         IReadOnlyList<WebhookSubscription> subscriptions,
         IOutboxStore outboxStore,
         IDeliveryAttemptStore attemptStore,
-        IWebhookDeliverer deliverer,
+        IWebhookDeliverer? deliverer,
         CancellationToken ct)
     {
         if (subscriptions.Count == 0)
@@ -289,7 +308,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
             return;
         }
 
-        var (successCount, failedCount, exhaustedCount, lastError, newAttempts) = outcome;
+        var (successCount, failedCount, exhaustedCount, lastError, newAttempts, retryAfter) = outcome;
 
         // ── BOOKKEEPING PHASE ──────────────────────────────────────────────────
         // Errors here must NOT schedule a global retry if any delivery already succeeded —
@@ -333,9 +352,12 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
                 {
                     OutboxMetrics.MessagesProcessed.Add(1,
                         new KeyValuePair<string, object?>("event_type", message.EventType));
+                    OutboxMetrics.EndToEndLatency.Record((DateTimeOffset.UtcNow - message.CreatedAt).TotalMilliseconds,
+                        new KeyValuePair<string, object?>("event_type", message.EventType));
                 }
                 else
                 {
+                    OutboxMetrics.LocksLost.Add(1);
                     // Lock was stolen AFTER successful delivery. The success records ARE saved
                     // (bookkeeping phase succeeded), so any other instance that picks this up
                     // will call GetDeliveryStatesAsync, find HasSuccess=true, skip delivery,
@@ -350,14 +372,14 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
             {
                 await HandleMessageFailureAsync(
                     message, lockedBy, outboxStore,
-                    lastError ?? "One or more deliveries failed", ct);
+                    lastError ?? "One or more deliveries failed", ct, retryAfter);
             }
             else
             {
-                // exhaustedCount > 0, failedCount == 0 — every subscription hit its per-sub
-                // limit without ever succeeding. Dead-letter so it doesn't spin forever.
+                // exhaustedCount > 0, failedCount == 0 — every remaining subscription either hit its
+                // per-sub limit or was rejected permanently. Dead-letter so it doesn't spin forever.
                 _logger.LogError(
-                    "Message {MessageId}: {Exhausted}/{Total} subscriptions exhausted all retries without success — dead-lettering",
+                    "Message {MessageId}: {Exhausted}/{Total} subscriptions exhausted their retries or failed permanently — dead-lettering",
                     message.Id, exhaustedCount, total);
 
                 if (await outboxStore.MarkAsDeadLetteredAsync(message.Id, lockedBy, ct))
@@ -387,13 +409,14 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
         int FailedCount,
         int ExhaustedCount,
         string? LastError,
-        List<DeliveryAttempt> NewAttempts);
+        List<DeliveryAttempt> NewAttempts,
+        TimeSpan? RetryAfter);
 
     private async Task<DeliveryOutcome> DeliverToSubscriptionsAsync(
         OutboxMessage message,
         IReadOnlyList<WebhookSubscription> subscriptions,
         IReadOnlyDictionary<Guid, SubscriptionDeliveryState> states,
-        IWebhookDeliverer deliverer,
+        IWebhookDeliverer? deliverer,
         CancellationToken ct)
     {
         // Thread-safe accumulators for parallel delivery.
@@ -401,6 +424,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
         var failedCountLocal  = 0;
         var exhaustedCountLocal = 0;
         string? lastErrorLocal = null;
+        long retryAfterTicks = 0;
         var attemptsLock = new object();
         var localNewAttempts = new List<DeliveryAttempt>(subscriptions.Count);
 
@@ -415,38 +439,44 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
             {
                 states.TryGetValue(subscription.Id, out var state);
                 var attemptCount = state?.AttemptCount ?? 0;
-                var hasSuccess   = state?.HasSuccess   ?? false;
 
-                if (hasSuccess)
+                // Exactly-once per subscription on our side: a recorded success is never re-sent.
+                if (state?.HasSuccess == true)
                 {
                     Interlocked.Increment(ref successCountLocal);
                     return;
                 }
 
-                if (attemptCount > subscription.MaxRetries)
+                // Closed: rejected permanently earlier, or per-subscription budget used up
+                // (MaxRetries retries = MaxRetries + 1 attempts).
+                if (state?.HasPermanentFailure == true || attemptCount > subscription.MaxRetries)
                 {
                     Interlocked.Increment(ref exhaustedCountLocal);
                     _logger.LogWarning(
-                        "Subscription {SubscriptionId} exhausted {Max} retries for message {MessageId}",
-                        subscription.Id, subscription.MaxRetries, message.Id);
+                        "Subscription {SubscriptionId} is closed for message {MessageId} ({Attempts} attempts, permanent failure: {Permanent})",
+                        subscription.Id, message.Id, attemptCount, state?.HasPermanentFailure == true);
                     return;
                 }
 
-                // Derive a deterministic delivery ID from (MessageId, SubscriptionId, AttemptNumber).
-                // This allows webhook consumers to deduplicate retries of the same attempt using
-                // X-Outbox-Delivery-Id as an idempotency key. A new attempt number produces a
-                // different ID, which is correct (it IS a different delivery attempt).
+                // Deterministic per-attempt ID (MessageId, SubscriptionId, AttemptNumber). Also the
+                // attempt row's primary key: two workers racing on the same attempt cannot both record it.
                 var deliveryId = DeriveDeliveryId(message.Id, subscription.Id, attemptCount + 1);
 
-                var result = await deliverer.DeliverAsync(message, subscription, deliveryId, token);
+                var result = _handlers is not null && _handlers.Owns(subscription)
+                    ? await _handlers.DispatchAsync(message, subscription, attemptCount + 1, token)
+                    : await (deliverer ?? throw new InvalidOperationException(
+                        "No IWebhookDeliverer registered for webhook subscription " + subscription.Id + " (call AddWebhookDelivery)."))
+                        .DeliverAsync(message, subscription, deliveryId, token);
 
                 var attempt = new DeliveryAttempt
                 {
-                    Id = deliveryId,   // same as the header — stored for correlation
+                    Id = deliveryId,
                     OutboxMessageId = message.Id,
                     WebhookSubscriptionId = subscription.Id,
                     AttemptNumber = attemptCount + 1,
-                    Status = result.Success ? DeliveryStatus.Success : DeliveryStatus.Failed,
+                    Status = result.Success ? DeliveryStatus.Success
+                           : result.IsPermanentFailure ? DeliveryStatus.DeadLettered
+                           : DeliveryStatus.Failed,
                     HttpStatusCode = result.HttpStatusCode,
                     ResponseBody = result.ResponseBody,
                     ErrorMessage = result.ErrorMessage,
@@ -458,11 +488,25 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
                     localNewAttempts.Add(attempt);
 
                 if (result.Success)
+                {
                     Interlocked.Increment(ref successCountLocal);
+                }
+                else if (result.IsPermanentFailure)
+                {
+                    Interlocked.Increment(ref exhaustedCountLocal);
+                    OutboxMetrics.PermanentFailures.Add(1, new KeyValuePair<string, object?>("event_type", message.EventType));
+                    Volatile.Write(ref lastErrorLocal, result.ErrorMessage);
+                }
                 else
                 {
                     Interlocked.Increment(ref failedCountLocal);
                     Volatile.Write(ref lastErrorLocal, result.ErrorMessage);
+                    if (result.RetryAfter is { } ra)
+                    {
+                        long current;
+                        do { current = Interlocked.Read(ref retryAfterTicks); }
+                        while (ra.Ticks > current && Interlocked.CompareExchange(ref retryAfterTicks, ra.Ticks, current) != current);
+                    }
                 }
             });
 
@@ -471,7 +515,17 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
             failedCountLocal,
             exhaustedCountLocal,
             lastErrorLocal,
-            localNewAttempts);
+            localNewAttempts,
+            retryAfterTicks > 0 ? TimeSpan.FromTicks(retryAfterTicks) : null);
+    }
+
+    // In-process handlers (AddHandlers) are subscriptions too, tracked per message like endpoints.
+    private IReadOnlyList<WebhookSubscription> WithHandlers(OutboxMessage message, IReadOnlyList<WebhookSubscription> external)
+    {
+        if (_handlers is null) return external;
+        var local = _handlers.GetSubscriptions(message);
+        if (local.Count == 0) return external;
+        return external.Count == 0 ? local : [.. external, .. local];
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -529,7 +583,8 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
         string lockedBy,
         IOutboxStore outboxStore,
         string error,
-        CancellationToken ct)
+        CancellationToken ct,
+        TimeSpan? retryAfter = null)
     {
         // message.RetryCount is a snapshot from LockNextBatchAsync; use it as a
         // best-effort value for computing delay. The DB value is the authoritative
@@ -538,7 +593,9 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
 
         if (nextDelay.HasValue)
         {
-            var nextRetryAt = DateTimeOffset.UtcNow.Add(nextDelay.Value);
+            // Never retry sooner than the receiver asked for (Retry-After on 429/503).
+            var delay = retryAfter is { } ra && ra > nextDelay.Value ? ra : nextDelay.Value;
+            var nextRetryAt = DateTimeOffset.UtcNow.Add(delay);
 
             if (await outboxStore.IncrementRetryAsync(message.Id, lockedBy, nextRetryAt, error, ct))
             {
@@ -551,6 +608,7 @@ public sealed class OutboxProcessingPipeline : IOutboxProcessor
             }
             else
             {
+                OutboxMetrics.LocksLost.Add(1);
                 _logger.LogWarning("Lock lost for message {MessageId} during failure handling", message.Id);
             }
         }

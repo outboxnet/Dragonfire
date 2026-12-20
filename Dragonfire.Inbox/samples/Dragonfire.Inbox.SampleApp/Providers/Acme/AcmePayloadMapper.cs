@@ -1,16 +1,22 @@
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
+using Dragonfire.Inbox.Hashing;
 using Dragonfire.Inbox.Interfaces;
 using Dragonfire.Inbox.Models;
 
 namespace Dragonfire.Inbox.SampleApp.Providers.Acme;
 
 /// <summary>
-/// Demo payload mapper for "Acme". Pulls <c>event_type</c>, <c>event_id</c>, and
-/// <c>account_id</c> from the JSON body to populate the canonical inbox fields.
-/// Separated from <see cref="AcmeSignatureValidator"/> so payload-parsing tests don't
-/// need to fabricate valid signatures.
+/// Demo payload mapper for "Acme". Accepts either a single event
+/// (<c>{"event_type": ..., "event_id": ..., "account_id": ..., "resource_id": ...}</c>) or a
+/// multi-event body (<c>{"account_id": ..., "events": [ {...}, {...} ]}</c>).
+/// <para>
+/// A multi-event body is split with <see cref="WebhookParseResult.Batch"/>: every event becomes
+/// its own inbox message — stored atomically with its siblings, deduplicated individually by
+/// <c>event_id</c>, ordered per <c>resource_id</c> and dispatched alone. An extra
+/// <c>acme.batch</c> envelope message lets a handler opt in to the batch as a whole.
+/// </para>
+/// Separated from <see cref="AcmeSignatureValidator"/> so payload-parsing tests don't need to
+/// fabricate valid signatures.
 /// </summary>
 public sealed class AcmePayloadMapper : IWebhookPayloadMapper
 {
@@ -21,39 +27,35 @@ public sealed class AcmePayloadMapper : IWebhookPayloadMapper
         {
             using var doc = JsonDocument.Parse(context.RawBody);
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return Task.FromResult(WebhookParseResult.Invalid("Body must be a JSON object"));
 
-            if (!root.TryGetProperty("event_type", out var typeElem) ||
-                typeElem.ValueKind != JsonValueKind.String)
-                return Task.FromResult(WebhookParseResult.Invalid("Missing 'event_type'"));
+            var accountId = ReadString(root, "account_id");
 
-            var eventType = typeElem.GetString()!;
+            if (root.TryGetProperty("events", out var events) && events.ValueKind == JsonValueKind.Array)
+            {
+                var results = new List<WebhookParseResult>();
+                var i = 0;
+                foreach (var e in events.EnumerateArray())
+                {
+                    var single = MapEvent(e, e.GetRawText(), accountId);
+                    if (!single.IsValid)
+                        return Task.FromResult(WebhookParseResult.Invalid($"events[{i}]: {single.InvalidReason}"));
+                    results.Add(single);
+                    i++;
+                }
 
-            var eventId = root.TryGetProperty("event_id", out var idElem) &&
-                          idElem.ValueKind == JsonValueKind.String
-                ? idElem.GetString()
-                : null;
+                // Opt-in batch view for handlers that want the whole request.
+                results.Add(WebhookParseResult.Valid(
+                    eventType: "acme.batch",
+                    payload: context.RawBody,
+                    contentSha256: WebhookPayloadHashing.ComputeSha256Hex(context.RawBody),
+                    tenantId: accountId));
 
-            var accountId = root.TryGetProperty("account_id", out var acctElem) &&
-                            acctElem.ValueKind == JsonValueKind.String
-                ? acctElem.GetString()
-                : null;
+                return Task.FromResult(WebhookParseResult.Batch(results));
+            }
 
-            var entityId = root.TryGetProperty("resource_id", out var resElem) &&
-                           resElem.ValueKind == JsonValueKind.String
-                ? resElem.GetString()
-                : null;
-
-            var contentSha = ComputeSha256Hex(context.RawBody);
-
-            return Task.FromResult(WebhookParseResult.Valid(
-                eventType: eventType,
-                payload: context.RawBody,
-                contentSha256: contentSha,
-                providerEventId: eventId,
-                entityId: entityId,
-                tenantId: accountId,
-                headers: null,
-                correlationId: eventId));
+            return Task.FromResult(MapEvent(root, context.RawBody, accountId));
         }
         catch (JsonException)
         {
@@ -61,10 +63,27 @@ public sealed class AcmePayloadMapper : IWebhookPayloadMapper
         }
     }
 
-    private static string ComputeSha256Hex(string body)
+    private static WebhookParseResult MapEvent(JsonElement e, string payload, string? accountId)
     {
-        Span<byte> hash = stackalloc byte[32];
-        SHA256.HashData(Encoding.UTF8.GetBytes(body), hash);
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        if (e.ValueKind != JsonValueKind.Object)
+            return WebhookParseResult.Invalid("Event must be a JSON object");
+
+        var eventType = ReadString(e, "event_type");
+        if (string.IsNullOrEmpty(eventType))
+            return WebhookParseResult.Invalid("Missing 'event_type'");
+
+        var eventId = ReadString(e, "event_id");
+        return WebhookParseResult.Valid(
+            eventType: eventType,
+            payload: payload,
+            contentSha256: WebhookPayloadHashing.ComputeSha256Hex(payload),
+            providerEventId: eventId,
+            entityId: ReadString(e, "resource_id"),
+            tenantId: ReadString(e, "account_id") ?? accountId,
+            headers: null,
+            correlationId: eventId);
     }
+
+    private static string? ReadString(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 }

@@ -63,18 +63,18 @@ namespace Dragonfire.Outbox.SampleApp.Data
 
                 foreach (var item in Enumerable.Range(0, 100))
                 {
+                    await using var transaction = await _context.Database.BeginTransactionAsync();
 
-                    var transaction = await _context.Database.BeginTransactionAsync();
-
-                    sampleEntity.Id = Guid.NewGuid();
-                    _context.Add(sampleEntity);
+                    // A new entity per iteration: re-adding one tracked instance with a changed key throws.
+                    var entity = new SampleEntity { Id = Guid.NewGuid(), Data1 = sampleEntity.Data1 };
+                    _context.Add(entity);
                     await _context.SaveChangesAsync();
 
                     await outboxPublisher.PublishAsync("eventType", new
                     {
-                        id = sampleEntity.Id,
-                        prop = $"{sampleEntity.Data1}_{item}"
-                    });
+                        id = entity.Id,
+                        prop = $"{entity.Data1}_{item}"
+                    }, entityId: entity.Id.ToString());
 
                     await transaction.CommitAsync();
                 }

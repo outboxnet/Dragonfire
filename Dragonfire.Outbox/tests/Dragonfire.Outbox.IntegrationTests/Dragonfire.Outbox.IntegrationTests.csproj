@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Dragonfire.Outbox.EntityFrameworkCore\Dragonfire.Outbox.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Outbox.Processor\Dragonfire.Outbox.Processor.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Outbox.Sqlite\Dragonfire.Outbox.Sqlite.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Outbox.SqlServer\Dragonfire.Outbox.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\Dragonfire.Outbox.Connectors.Webhook\Dragonfire.Outbox.Connectors.Webhook.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="FluentAssertions" />
+  </ItemGroup>
+</Project>

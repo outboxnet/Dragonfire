@@ -62,7 +62,7 @@ public sealed class GitHubWebhookProvider : IWebhookProvider
 
         // X-GitHub-Delivery is a per-delivery UUID that's stable across retries, making it
         // ideal as the provider event ID for dedup.
-        var deliveryId = context.Headers.TryGetValue(DeliveryHeader, out var did) ? did : null;
+        var deliveryId = context.Headers.TryGetValue(DeliveryHeader, out var did) && !string.IsNullOrWhiteSpace(did) ? did : null;
 
         // Try to extract repo full_name for the partition key so ordered processing groups
         // events by repo rather than emitting one giant serial stream per tenant.
@@ -72,18 +72,21 @@ public sealed class GitHubWebhookProvider : IWebhookProvider
         {
             using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return Task.FromResult(WebhookParseResult.Invalid("Body must be a JSON object"));
 
-            if (root.TryGetProperty("repository", out var repoElem))
+            if (root.TryGetProperty("repository", out var repoElem) && repoElem.ValueKind == JsonValueKind.Object)
             {
                 if (repoElem.TryGetProperty("full_name", out var repoFull) &&
                     repoFull.ValueKind == JsonValueKind.String)
                     entityId = repoFull.GetString();
             }
-            if (root.TryGetProperty("installation", out var instElem) &&
+            if (root.TryGetProperty("installation", out var instElem) && instElem.ValueKind == JsonValueKind.Object &&
                 instElem.TryGetProperty("id", out var instIdElem) &&
                 instIdElem.ValueKind == JsonValueKind.Number)
             {
-                tenantId = instIdElem.GetInt64().ToString();
+                // Raw JSON text: never throws (GetInt64 threw FormatException on non-integers → HTTP 500).
+                tenantId = instIdElem.GetRawText();
             }
         }
         catch (JsonException)

@@ -1,0 +1,80 @@
+@model DashboardViewModel
+@{ ViewData["Title"] = "Dashboard"; }
+
+<div class="row g-3 mb-4">
+    @{
+        var tiles = new (string Label, long Value, string Css, MessageStatus? Filter)[]
+        {
+            ("Pending", Model.Stats.Pending, "text-secondary", MessageStatus.Pending),
+            ("Processing", Model.Stats.Processing, "text-info", MessageStatus.Processing),
+            ("Scheduled retries", Model.Stats.ScheduledRetries, "text-warning", MessageStatus.Pending),
+            ("Dead-lettered", Model.Stats.DeadLettered, "text-danger", MessageStatus.DeadLettered),
+        };
+    }
+    @foreach (var t in tiles)
+    {
+        <div class="col-md-2">
+            <a class="text-decoration-none" asp-controller="Outbox" asp-action="Index" asp-route-status="@t.Filter">
+                <div class="card p-3"><div class="text-muted small">@t.Label</div><div class="stat @t.Css">@t.Value</div></div>
+            </a>
+        </div>
+    }
+    <div class="col-md-2">
+        <div class="card p-3"><div class="text-muted small">Oldest undelivered</div>
+            <div class="stat">@(Model.Stats.OldestPendingCreatedAt is { } o ? Ui.Ago(o) : "—")</div></div>
+    </div>
+    <div class="col-md-2">
+        <div class="card p-3"><div class="text-muted small">Health</div>
+            <div class="stat @(Model.HealthStatus == "Healthy" ? "text-success" : "text-warning")">@Model.HealthStatus</div></div>
+    </div>
+</div>
+
+<div class="row g-3">
+    <div class="col-lg-5">
+        <div class="card p-3 mb-3">
+            <h5>Configuration</h5>
+            <table class="table table-sm mb-2">
+                <tr><th>Publish mode</th><td><span class="badge text-bg-primary">@Model.PublishMode</span></td></tr>
+                <tr><th>Dispatch mode</th><td><span class="badge text-bg-primary">@Model.DispatchMode</span></td></tr>
+                <tr><th>Tenant (navbar)</th><td>@(Model.Tenant ?? "none")</td></tr>
+            </table>
+            <p class="small text-muted mb-0">
+                Change <span class="mono">Outbox:PublishMode</span> (<i>Explicit</i> | <i>AutomaticCapture</i>) and
+                <span class="mono">Outbox:DispatchMode</span> (<i>Background</i> | <i>Explicit</i>) in appsettings.json.
+                Both publishing paths are available per request on the order form regardless.
+            </p>
+        </div>
+        <div class="card p-3">
+            <h5>Delivery targets</h5>
+            <p class="small text-muted">Each target is tracked independently per message: a failing one is retried alone; a successful one never runs again.</p>
+            <table class="table table-sm align-middle">
+                <thead><tr><th>Kind</th><th>Name</th><th>Event</th><th>Retries</th><th>Timeout</th><th>Bulkhead</th></tr></thead>
+                @foreach (var t in Model.Targets)
+                {
+                    <tr>
+                        <td><span class="badge @(t.Kind == "Webhook" ? "text-bg-dark" : "text-bg-light border")">@t.Kind</span></td>
+                        <td class="mono">@t.Name</td><td class="mono">@t.EventType</td>
+                        <td>@t.MaxRetries</td><td>@t.Timeout.TotalSeconds s</td><td>@(t.MaxConcurrency?.ToString() ?? "—")</td>
+                    </tr>
+                }
+            </table>
+        </div>
+    </div>
+    <div class="col-lg-7">
+        <div class="card p-3 mb-3">
+            <h5>Try it</h5>
+            <ol class="mb-0">
+                <li><a asp-controller="Orders" asp-action="Create">Place an order</a>: pick automatic capture or explicit publishing, optionally "dispatch now".</li>
+                <li>Place one with total &gt; 10,000: the fraud-check handler fails permanently, the message is dead-lettered, the webhook and other handlers still succeed. Redrive it from the <a asp-controller="Outbox" asp-action="Index" asp-route-status="DeadLettered">dead-letter list</a>.</li>
+                <li>Ship / cancel an order: entity events, delivered strictly in order per order.</li>
+                <li><a asp-controller="Inventory" asp-action="Index">Reserve stock</a>: several events published atomically in one call.</li>
+                <li>Bulk-create orders from the <a asp-controller="Orders" asp-action="Index">orders page</a> and watch <a asp-controller="Activity" asp-action="Index">live activity</a>.</li>
+                <li>Switch tenant in the navbar: the tenant is stamped on events and becomes part of the ordering partition.</li>
+            </ol>
+        </div>
+        <div class="card p-3">
+            <div class="d-flex justify-content-between"><h5>Recent activity</h5><a asp-controller="Activity" asp-action="Index">all →</a></div>
+            <partial name="_ActivityTable" model="Model.Activity" />
+        </div>
+    </div>
+</div>

@@ -20,7 +20,7 @@ internal static class WebhookSignatureHelpers
     /// dedup key falls back to <paramref name="providerEventId"/> in that case.
     /// </summary>
     public static string ComputeContentSha256IfNeeded(string body, string? providerEventId, bool alwaysCompute)
-        => alwaysCompute || string.IsNullOrEmpty(providerEventId)
+        => alwaysCompute || string.IsNullOrWhiteSpace(providerEventId)
             ? ComputeContentSha256(body)
             : string.Empty;
 

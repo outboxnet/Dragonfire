@@ -12,10 +12,12 @@ using Dragonfire.Inbox.Options;
 namespace Dragonfire.Inbox.Processor;
 
 /// <summary>
-/// Inbox dispatch pipeline. Locks messages, resolves matching handlers, runs them sequentially
-/// in registration order, records per-handler attempts, and decides the message's final
-/// disposition. Handlers are sequential (unlike the outbox's parallel subscription delivery)
-/// because inbox handlers often share a logical entity and ordering matters.
+/// Inbox dispatch pipeline. Locks messages, resolves matching handlers (routing, filters and
+/// configuration overrides), runs them sequentially or in parallel
+/// (<see cref="InboxHandlerOptions.ExecutionMode"/>) through global + per-handler middleware in
+/// each handler's own DI scope, records per-handler attempts, and decides the message's final
+/// disposition. Sequential is the default because inbox handlers often share a logical entity
+/// and ordering matters.
 /// </summary>
 /// <remarks>
 /// Three knobs on <see cref="InboxOptions"/> control the bookkeeping cost on the happy path:
@@ -37,12 +39,22 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
     private readonly InboxOptions _options;
     private readonly InboxProcessorOptions _processorOptions;
     private readonly ILogger<InboxProcessingPipeline> _logger;
+    private readonly Func<InboxHandlerOptions> _handlerOptions;
+    private readonly IReadOnlyList<InboxMiddlewareDescriptor> _globalMiddleware;
+
+    // Bulkheads (InboxHandlerRegistration.MaxConcurrency), one per handler name, shared by
+    // every message dispatched by this instance.
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _bulkheads = new(StringComparer.Ordinal);
 
     // ReleaseExpiredLocksAsync is a table-wide UPDATE; throttle so a saturated cold path
     // doesn't trigger it on every batch. The interval is configurable via
     // InboxProcessorOptions.ReleaseExpiredLocksInterval.
     private long _lastLockReleaseTicks = DateTimeOffset.MinValue.UtcTicks;
 
+    /// <summary>
+    /// Original constructor, kept for callers that construct the pipeline manually. Uses
+    /// default <see cref="InboxHandlerOptions"/> and no global middleware.
+    /// </summary>
     public InboxProcessingPipeline(
         IServiceScopeFactory scopeFactory,
         IInboxHandlerRegistry handlerRegistry,
@@ -50,6 +62,21 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         IOptions<InboxOptions> options,
         IOptions<InboxProcessorOptions> processorOptions,
         ILogger<InboxProcessingPipeline> logger)
+        : this(scopeFactory, handlerRegistry, retryPolicy, options, processorOptions, logger,
+               new StaticOptionsMonitor<InboxHandlerOptions>(new InboxHandlerOptions()),
+               Array.Empty<InboxMiddlewareDescriptor>())
+    {
+    }
+
+    public InboxProcessingPipeline(
+        IServiceScopeFactory scopeFactory,
+        IInboxHandlerRegistry handlerRegistry,
+        IInboxRetryPolicy retryPolicy,
+        IOptions<InboxOptions> options,
+        IOptions<InboxProcessorOptions> processorOptions,
+        ILogger<InboxProcessingPipeline> logger,
+        IOptionsMonitor<InboxHandlerOptions> handlerOptions,
+        IEnumerable<InboxMiddlewareDescriptor> globalMiddleware)
     {
         _scopeFactory = scopeFactory;
         _handlerRegistry = handlerRegistry;
@@ -57,13 +84,25 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         _options = options.Value;
         _processorOptions = processorOptions.Value;
         _logger = logger;
+        _handlerOptions = () => handlerOptions.CurrentValue;
+        _globalMiddleware = globalMiddleware.ToList();
     }
+
+    private sealed class StaticOptionsMonitor<T> : IOptionsMonitor<T>
+    {
+        public StaticOptionsMonitor(T value) => CurrentValue = value;
+        public T CurrentValue { get; }
+        public T Get(string? name) => CurrentValue;
+        public IDisposable? OnChange(Action<T, string?> listener) => null;
+    }
+
 
     public async Task<int> ProcessBatchAsync(CancellationToken ct = default, IReadOnlySet<Guid>? skipIds = null)
     {
         using var activity = InboxActivitySource.Source.StartActivity("inbox.process_batch");
         var batchStopwatch = Stopwatch.StartNew();
-        var lockedBy = _options.InstanceId;
+        // Fresh fencing token per lock acquisition (see InboxLockToken).
+        var lockedBy = InboxLockToken.Create(_options.InstanceId);
 
         try
         {
@@ -102,7 +141,8 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
 
     public async Task<bool> TryProcessByIdAsync(Guid messageId, CancellationToken ct = default)
     {
-        var lockedBy = _options.InstanceId;
+        // Fresh fencing token per lock acquisition (see InboxLockToken).
+        var lockedBy = InboxLockToken.Create(_options.InstanceId);
 
         using var scope = _scopeFactory.CreateScope();
         var sp = scope.ServiceProvider;
@@ -127,7 +167,8 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
 
         using var activity = InboxActivitySource.Source.StartActivity("inbox.process_by_ids");
         var batchStopwatch = Stopwatch.StartNew();
-        var lockedBy = _options.InstanceId;
+        // Fresh fencing token per lock acquisition (see InboxLockToken).
+        var lockedBy = InboxLockToken.Create(_options.InstanceId);
 
         try
         {
@@ -218,6 +259,36 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
 
     // ── Core dispatch ─────────────────────────────────────────────────────────
 
+    /// <summary>A matched registration with configuration overrides applied.</summary>
+    private sealed record ResolvedHandler(
+        InboxHandlerRegistration Registration,
+        int MaxRetries,
+        TimeSpan? Timeout,
+        int? MaxConcurrency);
+
+    private static List<ResolvedHandler> ResolveApplicable(
+        InboxMessage message,
+        IReadOnlyList<InboxHandlerRegistration> matching,
+        InboxHandlerOptions handlerOptions)
+    {
+        var result = new List<ResolvedHandler>(matching.Count);
+        foreach (var reg in matching)
+        {
+            handlerOptions.Handlers.TryGetValue(reg.HandlerName, out var ov);
+            if (ov?.Enabled == false) continue;
+            if (reg.Filter is { } filter && !filter(message)) continue;
+
+            var maxRetries = ov?.MaxRetries
+                             ?? (reg.UseDefaultMaxRetries ? handlerOptions.DefaultMaxRetries : reg.MaxRetries);
+            result.Add(new ResolvedHandler(
+                reg,
+                Math.Max(1, maxRetries),
+                ov?.Timeout ?? reg.Timeout ?? handlerOptions.DefaultTimeout,
+                ov?.MaxConcurrency ?? reg.MaxConcurrency));
+        }
+        return result;
+    }
+
     private async Task DispatchMessageAsync(
         InboxMessage message,
         string lockedBy,
@@ -230,9 +301,22 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         activity?.SetTag("inbox.provider_key", message.ProviderKey);
         activity?.SetTag("inbox.event_type", message.EventType);
 
+        var handlerOptions = _handlerOptions();
         var matching = _handlerRegistry.GetMatching(message.ProviderKey, message.EventType);
 
-        if (matching.Count == 0)
+        List<ResolvedHandler> applicable;
+        try
+        {
+            applicable = ResolveApplicable(message, matching, handlerOptions);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "Handler filter threw for message {MessageId}", message.Id);
+            bookkeeper.AddFailure(message, "Handler filter failed: " + ex.Message);
+            return;
+        }
+
+        if (applicable.Count == 0)
         {
             _logger.LogDebug(
                 "No handlers registered for provider {ProviderKey}, event {EventType} — marking message {MessageId} as processed",
@@ -248,7 +332,7 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
             try
             {
                 var attemptStore = sp.GetRequiredService<IInboxHandlerAttemptStore>();
-                var handlerNames = matching.Select(r => r.HandlerName).ToList();
+                var handlerNames = applicable.Select(r => r.Registration.HandlerName).ToList();
                 states = await attemptStore.GetHandlerStatesAsync(message.Id, handlerNames, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -266,40 +350,45 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         }
 
         // ── DISPATCH PHASE ─────────────────────────────────────────────────────
-        // Handlers run sequentially in registration order. If one fails we stop and let the
-        // retry cycle pick up where we left off — successful handlers won't re-run because
-        // their success records are persisted.
-        var outcome = await RunHandlersAsync(message, matching, states, sp, ct);
+        var outcome = await RunHandlersAsync(message, applicable, states, handlerOptions, sp, ct);
+        var messageSucceeded = outcome.FailedCount == 0 && outcome.ExhaustedCount == 0;
 
         // ── BOOKKEEPING PHASE ──────────────────────────────────────────────────
-        // Filter attempts according to the configured policy before publishing into the
-        // bookkeeper. The flush stage is responsible for the actual round-trip.
+        // RecordAttemptsOnSuccess=false only drops success rows when the whole message
+        // succeeded. If any handler failed the message will be dispatched again, and the
+        // success rows are exactly what stops the succeeded handlers from re-running —
+        // dropping them (the previous behaviour) re-ran succeeded handlers on every retry.
         if (_options.RecordHandlerAttempts && outcome.NewAttempts.Count > 0)
         {
             foreach (var attempt in outcome.NewAttempts)
             {
                 var keep = attempt.Status != InboxHandlerStatus.Success
-                           || _options.RecordAttemptsOnSuccess;
+                           || _options.RecordAttemptsOnSuccess
+                           || !messageSucceeded;
                 if (keep) bookkeeper.Attempts.Add(attempt);
             }
         }
 
         // ── DECISION PHASE ─────────────────────────────────────────────────────
-        if (outcome.FailedCount == 0 && outcome.ExhaustedCount == 0)
+        if (messageSucceeded)
         {
             bookkeeper.AddSuccess(message);
         }
-        else if (outcome.FailedCount > 0)
+        else if (outcome.FailedCount > 0 && (_options.RecordHandlerAttempts || outcome.ExhaustedCount == 0))
         {
+            // At least one handler can still succeed on retry. Handlers that already
+            // succeeded or are dead-lettered are skipped next time (attempt records).
             bookkeeper.AddFailure(message, outcome.LastError ?? "One or more handlers failed");
         }
         else
         {
-            // All remaining handlers are exhausted — dead-letter the message so it doesn't spin.
+            // Every handler has settled and at least one is dead-lettered (permanent failure
+            // or exhausted budget). Without attempt tracking a permanent failure cannot be
+            // remembered, so it dead-letters immediately.
             _logger.LogError(
-                "Message {MessageId}: {Exhausted} handler(s) exhausted retries — dead-lettering",
-                message.Id, outcome.ExhaustedCount);
-            bookkeeper.AddDeadLetter(message);
+                "Message {MessageId}: {Exhausted} handler(s) failed permanently or exhausted retries — dead-lettering. Last error: {Error}",
+                message.Id, outcome.ExhaustedCount, outcome.LastError);
+            bookkeeper.AddDeadLetter(message, outcome.LastError);
         }
     }
 
@@ -531,7 +620,7 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         }
     }
 
-    // ── Sequential handler dispatch ───────────────────────────────────────────
+    // ── Handler execution ─────────────────────────────────────────────────────
 
     private static readonly IReadOnlyDictionary<string, HandlerAttemptState> EmptyStates =
         new Dictionary<string, HandlerAttemptState>();
@@ -543,10 +632,15 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         string? LastError,
         List<InboxHandlerAttempt> NewAttempts);
 
+    private enum HandlerResultKind { Success, Retryable, DeadLettered }
+
+    private sealed record HandlerResult(HandlerResultKind Kind, InboxHandlerAttempt Attempt);
+
     private async Task<DispatchOutcome> RunHandlersAsync(
         InboxMessage message,
-        IReadOnlyList<InboxHandlerRegistration> handlers,
+        IReadOnlyList<ResolvedHandler> handlers,
         IReadOnlyDictionary<string, HandlerAttemptState> states,
+        InboxHandlerOptions handlerOptions,
         IServiceProvider sp,
         CancellationToken ct)
     {
@@ -554,101 +648,230 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         var failedCount = 0;
         var exhaustedCount = 0;
         string? lastError = null;
-        var newAttempts = new List<InboxHandlerAttempt>(handlers.Count);
 
-        foreach (var reg in handlers)
+        // 1. Classify against prior attempts: succeeded handlers never run again; dead-lettered
+        //    or exhausted handlers are skipped (they make the message end up dead-lettered).
+        var pending = new List<(ResolvedHandler Handler, int AttemptNumber)>(handlers.Count);
+        foreach (var h in handlers)
         {
-            states.TryGetValue(reg.HandlerName, out var state);
+            states.TryGetValue(h.Registration.HandlerName, out var state);
             var attemptCount = state?.AttemptCount ?? 0;
-            var hasSuccess = state?.HasSuccess ?? false;
 
-            if (hasSuccess)
+            if (state?.HasSuccess == true)
             {
                 successCount++;
                 continue;
             }
 
-            if (attemptCount >= reg.MaxRetries)
+            if (state?.IsDeadLettered == true || attemptCount >= h.MaxRetries)
             {
                 exhaustedCount++;
                 _logger.LogWarning(
-                    "Handler {HandlerName} exhausted {Max} attempts for message {MessageId}",
-                    reg.HandlerName, reg.MaxRetries, message.Id);
+                    "Handler {HandlerName} is dead-lettered for message {MessageId} ({Attempts}/{Max} attempts)",
+                    h.Registration.HandlerName, message.Id, attemptCount, h.MaxRetries);
                 continue;
             }
 
-            var attemptNumber = attemptCount + 1;
-            var stopwatch = Stopwatch.StartNew();
-            InboxHandlerStatus status;
-            string? errorMessage = null;
+            pending.Add((h, attemptCount + 1));
+        }
 
-            try
+        // 2. Execute.
+        var results = new List<HandlerResult>(pending.Count);
+        if (handlerOptions.ExecutionMode == InboxHandlerExecutionMode.Parallel && pending.Count > 1)
+        {
+            var parallelResults = new HandlerResult[pending.Count];
+            await Parallel.ForEachAsync(
+                Enumerable.Range(0, pending.Count),
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, handlerOptions.MaxDegreeOfParallelism),
+                    CancellationToken = ct
+                },
+                async (i, _) =>
+                {
+                    var (h, attemptNumber) = pending[i];
+                    parallelResults[i] = await ExecuteHandlerAsync(
+                        message, h, attemptNumber, sp, ownScope: true, handlerOptions, ct);
+                });
+            results.AddRange(parallelResults);
+        }
+        else
+        {
+            foreach (var (h, attemptNumber) in pending)
             {
-                var handler = (IInboxHandler)sp.GetRequiredService(reg.HandlerType);
-                await handler.HandleAsync(message, ct);
-                stopwatch.Stop();
-                status = InboxHandlerStatus.Success;
-                successCount++;
+                var result = await ExecuteHandlerAsync(
+                    message, h, attemptNumber, sp, handlerOptions.ScopePerHandler, handlerOptions, ct);
+                results.Add(result);
 
-                InboxMetrics.HandlerSuccesses.Add(1,
-                    new KeyValuePair<string, object?>("handler", reg.HandlerName),
-                    new KeyValuePair<string, object?>("provider", message.ProviderKey),
-                    new KeyValuePair<string, object?>("event_type", message.EventType));
+                // Sequential dispatch stops on a retryable failure so downstream handlers
+                // observe a consistent entity state on the next retry. A handler that is
+                // dead-lettered does not block the ones after it (it never runs again).
+                if (result.Kind == HandlerResultKind.Retryable && !handlerOptions.ContinueOnFailure)
+                    break;
             }
-            catch (OperationCanceledException)
+        }
+
+        // 3. Aggregate.
+        var newAttempts = new List<InboxHandlerAttempt>(results.Count);
+        foreach (var r in results)
+        {
+            newAttempts.Add(r.Attempt);
+            switch (r.Kind)
             {
-                // Propagate cancellation — no attempt record, no retry scheduling.
-                throw;
+                case HandlerResultKind.Success:
+                    successCount++;
+                    break;
+                case HandlerResultKind.Retryable:
+                    failedCount++;
+                    lastError = r.Attempt.ErrorMessage;
+                    break;
+                default:
+                    exhaustedCount++;
+                    lastError = r.Attempt.ErrorMessage;
+                    break;
             }
-            catch (Exception ex)
-            {
-                stopwatch.Stop();
-                errorMessage = ex.Message;
-                failedCount++;
-                lastError = ex.Message;
-
-                // Reached the per-handler limit with this failure → will be treated as exhausted
-                // on the next dispatch (attemptCount == MaxRetries at that point).
-                status = attemptNumber >= reg.MaxRetries
-                    ? InboxHandlerStatus.DeadLettered
-                    : InboxHandlerStatus.Failed;
-
-                InboxMetrics.HandlerFailures.Add(1,
-                    new KeyValuePair<string, object?>("handler", reg.HandlerName),
-                    new KeyValuePair<string, object?>("provider", message.ProviderKey),
-                    new KeyValuePair<string, object?>("event_type", message.EventType));
-
-                _logger.LogError(ex,
-                    "Handler {HandlerName} failed for message {MessageId} (attempt {Attempt}/{Max})",
-                    reg.HandlerName, message.Id, attemptNumber, reg.MaxRetries);
-            }
-
-            InboxMetrics.HandlerAttempts.Add(1,
-                new KeyValuePair<string, object?>("handler", reg.HandlerName),
-                new KeyValuePair<string, object?>("provider", message.ProviderKey),
-                new KeyValuePair<string, object?>("event_type", message.EventType));
-            InboxMetrics.HandlerDuration.Record(stopwatch.Elapsed.TotalMilliseconds,
-                new KeyValuePair<string, object?>("handler", reg.HandlerName));
-
-            newAttempts.Add(new InboxHandlerAttempt
-            {
-                Id = Guid.NewGuid(),
-                InboxMessageId = message.Id,
-                HandlerName = reg.HandlerName,
-                AttemptNumber = attemptNumber,
-                Status = status,
-                DurationMs = (long)stopwatch.Elapsed.TotalMilliseconds,
-                ErrorMessage = errorMessage,
-                AttemptedAt = DateTimeOffset.UtcNow
-            });
-
-            // Sequential dispatch — stop on first failure so downstream handlers observe
-            // a consistent entity state on the next retry.
-            if (status != InboxHandlerStatus.Success)
-                break;
         }
 
         return new DispatchOutcome(successCount, failedCount, exhaustedCount, lastError, newAttempts);
+    }
+
+    /// <summary>
+    /// Runs one handler attempt: bulkhead → timeout → own DI scope → global + per-handler
+    /// middleware → handler. Never throws except for host shutdown.
+    /// </summary>
+    private async Task<HandlerResult> ExecuteHandlerAsync(
+        InboxMessage message,
+        ResolvedHandler handler,
+        int attemptNumber,
+        IServiceProvider messageServices,
+        bool ownScope,
+        InboxHandlerOptions handlerOptions,
+        CancellationToken ct)
+    {
+        var reg = handler.Registration;
+        var tags = new[]
+        {
+            new KeyValuePair<string, object?>("handler", reg.HandlerName),
+            new KeyValuePair<string, object?>("provider", message.ProviderKey),
+            new KeyValuePair<string, object?>("event_type", message.EventType)
+        };
+
+        SemaphoreSlim? bulkhead = null;
+        if (handler.MaxConcurrency is int maxConcurrency)
+        {
+            bulkhead = _bulkheads.GetOrAdd(reg.HandlerName,
+                static (_, n) => new SemaphoreSlim(n, n), Math.Max(1, maxConcurrency));
+            await bulkhead.WaitAsync(ct);
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        CancellationTokenSource? timeoutCts = null;
+        AsyncServiceScope? scope = null;
+        HandlerResultKind kind;
+        string? error = null;
+        Exception? failure = null;
+
+        try
+        {
+            if (handler.Timeout is { } timeout)
+            {
+                timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(timeout);
+            }
+            var token = timeoutCts?.Token ?? ct;
+
+            scope = ownScope ? _scopeFactory.CreateAsyncScope() : null;
+            var services = scope?.ServiceProvider ?? messageServices;
+
+            var context = new InboxHandlerContext(message, reg, services, attemptNumber, handler.MaxRetries, token);
+            var pipeline = InboxMiddlewareDescriptor.Compose(
+                _globalMiddleware,
+                reg.Middleware,
+                reg.Invoker ?? InboxHandlerInvokers.ForRawHandler(reg.HandlerType));
+
+            await pipeline(context);
+            kind = HandlerResultKind.Success;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            // Host shutdown — no attempt record, no retry scheduling; the lock expires.
+            throw;
+        }
+        catch (Exception ex) when (timeoutCts?.IsCancellationRequested == true)
+        {
+            // Before this change any OperationCanceledException (including HttpClient
+            // timeouts) was rethrown as if the host were shutting down, which aborted the
+            // whole dispatch batch and skipped its bookkeeping.
+            failure = ex;
+            error = $"Handler timed out after {handler.Timeout!.Value.TotalMilliseconds:0} ms";
+            kind = attemptNumber >= handler.MaxRetries ? HandlerResultKind.DeadLettered : HandlerResultKind.Retryable;
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+            error = ex.Message;
+            kind = IsPermanent(ex, handlerOptions) || attemptNumber >= handler.MaxRetries
+                ? HandlerResultKind.DeadLettered
+                : HandlerResultKind.Retryable;
+        }
+        finally
+        {
+            stopwatch.Stop();
+            timeoutCts?.Dispose();
+            if (scope is { } s) await s.DisposeAsync();
+            bulkhead?.Release();
+        }
+
+        InboxMetrics.HandlerAttempts.Add(1, tags);
+        InboxMetrics.HandlerDuration.Record(stopwatch.Elapsed.TotalMilliseconds,
+            new KeyValuePair<string, object?>("handler", reg.HandlerName));
+
+        if (kind == HandlerResultKind.Success)
+        {
+            InboxMetrics.HandlerSuccesses.Add(1, tags);
+        }
+        else
+        {
+            InboxMetrics.HandlerFailures.Add(1, tags);
+            _logger.LogError(failure,
+                "Handler {HandlerName} failed for message {MessageId} (attempt {Attempt}/{Max}, {Disposition})",
+                reg.HandlerName, message.Id, attemptNumber, handler.MaxRetries,
+                kind == HandlerResultKind.DeadLettered ? "dead-lettered" : "will retry");
+        }
+
+        if (error is { Length: > 4000 }) error = error[..4000];
+
+        return new HandlerResult(kind, new InboxHandlerAttempt
+        {
+            Id = Guid.NewGuid(),
+            InboxMessageId = message.Id,
+            HandlerName = reg.HandlerName,
+            AttemptNumber = attemptNumber,
+            Status = kind switch
+            {
+                HandlerResultKind.Success => InboxHandlerStatus.Success,
+                HandlerResultKind.Retryable => InboxHandlerStatus.Failed,
+                _ => InboxHandlerStatus.DeadLettered
+            },
+            DurationMs = (long)stopwatch.Elapsed.TotalMilliseconds,
+            ErrorMessage = error,
+            AttemptedAt = DateTimeOffset.UtcNow
+        });
+    }
+
+    private bool IsPermanent(Exception ex, InboxHandlerOptions handlerOptions)
+    {
+        if (ex is InboxPermanentFailureException) return true;
+        if (handlerOptions.IsPermanentFailure is not { } classify) return false;
+        try
+        {
+            return classify(ex);
+        }
+        catch (Exception classifierError)
+        {
+            _logger.LogWarning(classifierError, "InboxHandlerOptions.IsPermanentFailure threw — treating failure as transient");
+            return false;
+        }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -697,7 +920,8 @@ public sealed class InboxProcessingPipeline : IInboxProcessor
         public void AddFailure(InboxMessage message, string error) =>
             Failures.Add((message, error));
 
-        public void AddDeadLetter(InboxMessage message) =>
+        // The reason is carried by the handler attempt rows; the store contract has no error column for dead-letters.
+        public void AddDeadLetter(InboxMessage message, string? reason = null) =>
             DeadLetters.Add(message);
 
         /// <summary>

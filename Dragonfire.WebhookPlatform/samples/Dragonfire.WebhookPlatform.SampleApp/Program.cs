@@ -130,6 +130,9 @@ app.MapUiHelpers();
 
 app.Run();
 
+// Exposed so integration tests can use WebApplicationFactory<Program>.
+public partial class Program;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Subscription seeding — copies the WebhookPlatform:Subscriptions section from
 // appsettings.json into the outbox WebhookSubscriptions table on first run.
@@ -149,7 +152,7 @@ internal static class SubscriptionSeeder
 
         foreach (var def in defs)
         {
-            if (string.IsNullOrWhiteSpace(def.Url) || existing.Contains(def.Url)) continue;
+            if (!def.Enabled || string.IsNullOrWhiteSpace(def.Url) || existing.Contains(def.Url)) continue;
 
             db.WebhookSubscriptions.Add(new WebhookSubscription
             {
@@ -178,5 +181,7 @@ internal static class SubscriptionSeeder
         public string? EventType { get; set; }
         public int? MaxRetries { get; set; }
         public int? TimeoutSeconds { get; set; }
+        /// <summary>Set to false to skip seeding this entry (e.g. tests, or no internet access).</summary>
+        public bool Enabled { get; set; } = true;
     }
 }

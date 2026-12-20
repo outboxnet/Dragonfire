@@ -57,6 +57,13 @@ public interface IOutboxStore
     /// </summary>
     Task<OutboxMessage?> TryLockByIdAsync(Guid messageId, TimeSpan visibilityTimeout, string lockedBy, CancellationToken ct = default);
 
+    /// <summary>
+    /// Like <see cref="TryLockByIdAsync"/>, for an explicit dispatch: may also take a message that is still
+    /// inside its initial explicit-dispatch hold (RetryCount = 0), but never one waiting for a real retry.
+    /// </summary>
+    Task<OutboxMessage?> TryLockForDispatchAsync(Guid messageId, TimeSpan visibilityTimeout, string lockedBy, CancellationToken ct = default)
+        => TryLockByIdAsync(messageId, visibilityTimeout, lockedBy, ct);
+
     Task<bool> IsLockHeldAsync(Guid messageId, string lockedBy, CancellationToken ct = default);
 
     Task ReleaseExpiredLocksAsync(CancellationToken ct = default);

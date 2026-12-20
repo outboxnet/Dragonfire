@@ -35,7 +35,7 @@
             <input asp-for="Secret"
                    class="w-full px-3 py-2 rounded border border-slate-300 text-sm font-mono focus:ring-2 focus:ring-orange-500 focus:border-orange-500" />
             <span asp-validation-for="Secret" class="text-xs text-red-700"></span>
-            <p class="text-xs text-slate-500 mt-1">Used as the HMAC-SHA256 key for the <code>X-Outbox-Signature</code> header.</p>
+            <p class="text-xs text-slate-500 mt-1">Used as the HMAC-SHA256 key for the <code>X-Outbox-Signature-256</code> header (and the legacy <code>X-Outbox-Signature</code>).</p>
         </div>
         <div>
             <label asp-for="TenantId" class="block text-xs uppercase tracking-wide text-slate-500 mb-1"></label>

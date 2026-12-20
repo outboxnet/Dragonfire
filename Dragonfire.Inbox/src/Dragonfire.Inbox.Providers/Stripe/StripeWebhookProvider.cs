@@ -73,6 +73,8 @@ public sealed class StripeWebhookProvider : IWebhookProvider
         {
             using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return Task.FromResult(WebhookParseResult.Invalid("Body must be a JSON object"));
 
             if (!root.TryGetProperty("type", out var typeElem) || typeElem.ValueKind != JsonValueKind.String)
                 return Task.FromResult(WebhookParseResult.Invalid("Missing 'type' field"));
@@ -89,8 +91,8 @@ public sealed class StripeWebhookProvider : IWebhookProvider
 
             // Extract the primary object's ID for ordered per-entity processing.
             entityId = null;
-            if (root.TryGetProperty("data", out var dataElem) &&
-                dataElem.TryGetProperty("object", out var objElem) &&
+            if (root.TryGetProperty("data", out var dataElem) && dataElem.ValueKind == JsonValueKind.Object &&
+                dataElem.TryGetProperty("object", out var objElem) && objElem.ValueKind == JsonValueKind.Object &&
                 objElem.TryGetProperty("id", out var objIdElem) &&
                 objIdElem.ValueKind == JsonValueKind.String)
             {

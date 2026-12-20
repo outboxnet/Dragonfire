@@ -36,6 +36,18 @@ public static class OutboxMetrics
     public static readonly Counter<long> BatchesProcessed =
         Meter.CreateCounter<long>("outbox.batches.processed", description: "Total batches processed");
 
+    public static readonly Counter<long> LocksLost =
+        Meter.CreateCounter<long>("outbox.locks.lost", description: "Status updates rejected because the lease had expired or moved to another owner");
+
+    public static readonly Counter<long> PermanentFailures =
+        Meter.CreateCounter<long>("outbox.delivery.permanent_failures", description: "Deliveries rejected permanently by the receiver (no retry)");
+
+    public static readonly Counter<long> MessagesRequeued =
+        Meter.CreateCounter<long>("outbox.messages.requeued", description: "Dead-lettered/failed messages requeued by an operator");
+
+    public static readonly Histogram<double> EndToEndLatency =
+        Meter.CreateHistogram<double>("outbox.message.latency_ms", "ms", "Time from publish to final delivery");
+
     public static readonly Histogram<int> BatchSize =
         Meter.CreateHistogram<int>("outbox.batch.size", "messages", "Number of messages per batch");
 }

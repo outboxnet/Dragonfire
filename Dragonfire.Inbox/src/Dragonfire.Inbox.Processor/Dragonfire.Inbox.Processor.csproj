@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>Dragonfire.Inbox.Processor</RootNamespace>
-    <Description>Background dispatch service for Dragonfire.Inbox inbox messages — runs registered handlers sequentially per entity</Description>
+    <Description>Background dispatch service for Dragonfire.Inbox inbox messages — composable handlers (sequential or parallel, middleware, per-handler retries) with ordered per-entity dispatch</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Dragonfire.Inbox.Core\Dragonfire.Inbox.Core.csproj" />

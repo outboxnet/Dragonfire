@@ -6,7 +6,16 @@ namespace Dragonfire.Inbox.Interfaces;
 /// Summary of prior handler attempts for a single inbox message.
 /// Retrieved in one batch query via <see cref="IInboxHandlerAttemptStore.GetHandlerStatesAsync"/>.
 /// </summary>
-public sealed record HandlerAttemptState(int AttemptCount, bool HasSuccess);
+public sealed record HandlerAttemptState(int AttemptCount, bool HasSuccess)
+{
+    /// <summary>
+    /// <c>true</c> when an attempt for this handler was recorded as
+    /// <see cref="InboxHandlerStatus.DeadLettered"/> (permanent failure or exhausted budget).
+    /// The dispatcher never re-invokes such a handler for the same message. Stores that do
+    /// not populate it fall back to the attempt-count check.
+    /// </summary>
+    public bool IsDeadLettered { get; init; }
+}
 
 public interface IInboxHandlerAttemptStore
 {

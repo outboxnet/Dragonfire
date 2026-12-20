@@ -80,6 +80,21 @@ public class InboxOptions
     /// </summary>
     public bool AlwaysComputeContentSha256 { get; set; } = false;
 
+    /// <summary>
+    /// Upper bound on the number of events a single multi-event webhook may be split into
+    /// (see <see cref="Models.WebhookParseResult.Batch"/>). Larger batches are rejected with
+    /// HTTP 400 before anything is persisted. Default: 1000.
+    /// </summary>
+    public int MaxEventsPerRequest { get; set; } = 1000;
+
+    /// <summary>
+    /// Request headers to persist on <see cref="Models.InboxMessage.Headers"/> when the
+    /// provider itself does not supply headers. Lets handler filters and middleware route on
+    /// headers (e.g. <c>X-Tenant-Id</c>). Matching is case-insensitive. Default: none — never
+    /// list signature or authorization headers here.
+    /// </summary>
+    public List<string> CapturedHeaders { get; set; } = new();
+
     private static string ResolveInstanceId()
     {
         var pod = Environment.GetEnvironmentVariable("KUBERNETES_POD_NAME");
